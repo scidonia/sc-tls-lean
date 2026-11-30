@@ -77,6 +77,45 @@ tagged.
 ```json
 {
   "version": 1,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "T0's outcome names the Lake manifest while its owned paths omitted lake-manifest.json, which the mandated lake build generates under the pinned toolchain.",
+      "changes": [
+        {
+          "item": "T0",
+          "field": "ownedPaths",
+          "kind": "scope",
+          "from": [
+            ".gitignore",
+            "AGENTS.md",
+            "LICENSE",
+            "NOTICE",
+            "README.md",
+            "flake.nix",
+            "flake.lock",
+            "lakefile.lean",
+            "lean-toolchain",
+            "Tls.lean"
+          ],
+          "to": [
+            ".gitignore",
+            "AGENTS.md",
+            "LICENSE",
+            "NOTICE",
+            "README.md",
+            "flake.nix",
+            "flake.lock",
+            "lakefile.lean",
+            "lake-manifest.json",
+            "lean-toolchain",
+            "Tls.lean"
+          ]
+        }
+      ]
+    }
+  ],
   "collector": "dag/tls-extraction",
   "base": "origin/main",
   "merge": "merge",
@@ -97,6 +136,7 @@ tagged.
         "flake.nix",
         "flake.lock",
         "lakefile.lean",
+        "lake-manifest.json",
         "lean-toolchain",
         "Tls.lean"
       ],
@@ -113,8 +153,12 @@ tagged.
       "id": "T1",
       "title": "OpenSSL session bridge",
       "outcome": "One C bridge drives an OpenSSL client session over memory BIOs with no socket and no callback into Lean, configures ALPN and reports the negotiated protocol, refuses every unverifiable peer with a distinct error, and releases every allocation on every path.",
-      "dependsOn": ["T0"],
-      "ownedPaths": ["c/"],
+      "dependsOn": [
+        "T0"
+      ],
+      "ownedPaths": [
+        "c/"
+      ],
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
@@ -130,8 +174,15 @@ tagged.
       "id": "T2",
       "title": "Runtime-free session",
       "outcome": "`Tls.Session` wraps the bridge in `IO` with `Except` outcomes: a caller drives handshake, feed, read, write, output, ALPN, and shutdown through one handle, and the built library's import closure contains no concurrency runtime.",
-      "dependsOn": ["T0", "T1"],
-      "ownedPaths": ["Tls/Session.lean", "Tls/Config.lean", "Tls.lean"],
+      "dependsOn": [
+        "T0",
+        "T1"
+      ],
+      "ownedPaths": [
+        "Tls/Session.lean",
+        "Tls/Config.lean",
+        "Tls.lean"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -145,8 +196,12 @@ tagged.
       "id": "T3",
       "title": "Close and eof policy",
       "outcome": "A pure state machine decides what the end of a stream means: a peer close_notify produces a clean end, a transport end without one produces a truncation error, and a write is admitted only while the session is open.",
-      "dependsOn": ["T0"],
-      "ownedPaths": ["Tls/Policy.lean"],
+      "dependsOn": [
+        "T0"
+      ],
+      "ownedPaths": [
+        "Tls/Policy.lean"
+      ],
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
@@ -159,8 +214,14 @@ tagged.
       "id": "T4",
       "title": "Conformance suite",
       "outcome": "`lake exe tls-contract` drives every TLS contract against independent local peers and exits non-zero on any mismatch; the cases are verified exchange, untrusted CA, name mismatch, ALPN selection, truncation, stall, clean close, and write ordering.",
-      "dependsOn": ["T2"],
-      "ownedPaths": ["Tls/Test/", "tests/", "fixtures/"],
+      "dependsOn": [
+        "T2"
+      ],
+      "ownedPaths": [
+        "Tls/Test/",
+        "tests/",
+        "fixtures/"
+      ],
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
@@ -173,8 +234,13 @@ tagged.
       "id": "T5",
       "title": "Reference blocking pump",
       "outcome": "`examples/blocking` performs a verified exchange over a plain `IO` socket using only `Tls.Session` and `Tls.Policy`, demonstrating that a runtime with no async monad can drive the package.",
-      "dependsOn": ["T2", "T3"],
-      "ownedPaths": ["examples/blocking/"],
+      "dependsOn": [
+        "T2",
+        "T3"
+      ],
+      "ownedPaths": [
+        "examples/blocking/"
+      ],
       "profile": "Focused",
       "workflow": "build-first",
       "evidence": [
