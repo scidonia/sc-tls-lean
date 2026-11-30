@@ -24,7 +24,8 @@ package tls where
 
 /-- The session library. Its root module is `Tls`; modules are added to the globs as they land. -/
 @[default_target]
-lean_lib Tls
+lean_lib Tls where
+  globs := #[.one `Tls, .submodules `Tls]
 
 /-- The OpenSSL bridge: `c/openssl.c` compiled and archived by Lake rather than by the dev shell, so
 editing the C source rebuilds the object and relinks everything that uses it. The bridge owns no
