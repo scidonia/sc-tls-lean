@@ -114,6 +114,58 @@ tagged.
           ]
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "Each item needs a path for its own checks: T1 and T3 had none, and T4's tests/ and fixtures/ prefixes would overlap two items independent of it. T1 gains the bridge probe root and its own subtrees, T3 a policy-check subtree, and T4 the suite subtrees plus AGENTS.md, which records the consolidated commands.",
+      "changes": [
+        {
+          "item": "T1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "c"
+          ],
+          "to": [
+            "c",
+            "Tls/Test/Main.lean",
+            "tests/bridge",
+            "fixtures/bridge"
+          ],
+          "basis": "boundary"
+        },
+        {
+          "item": "T3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Tls/Policy.lean"
+          ],
+          "to": [
+            "Tls/Policy.lean",
+            "tests/policy"
+          ],
+          "basis": "boundary"
+        },
+        {
+          "item": "T4",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Tls/Test",
+            "tests",
+            "fixtures"
+          ],
+          "to": [
+            "Tls/Test",
+            "tests/suite",
+            "fixtures/suite",
+            "AGENTS.md"
+          ],
+          "basis": "boundary"
+        }
+      ]
     }
   ],
   "collector": "dag/tls-extraction",
@@ -157,7 +209,10 @@ tagged.
         "T0"
       ],
       "ownedPaths": [
-        "c/"
+        "c",
+        "Tls/Test/Main.lean",
+        "tests/bridge",
+        "fixtures/bridge"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
@@ -200,7 +255,8 @@ tagged.
         "T0"
       ],
       "ownedPaths": [
-        "Tls/Policy.lean"
+        "Tls/Policy.lean",
+        "tests/policy"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
@@ -218,9 +274,10 @@ tagged.
         "T2"
       ],
       "ownedPaths": [
-        "Tls/Test/",
-        "tests/",
-        "fixtures/"
+        "Tls/Test",
+        "tests/suite",
+        "fixtures/suite",
+        "AGENTS.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
