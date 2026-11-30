@@ -166,6 +166,28 @@ tagged.
           "basis": "boundary"
         }
       ]
+    },
+    {
+      "revision": 4,
+      "source": "#proposal",
+      "reason": "The default library target builds only the root module Tls, so a new module under Tls/ is invisible to lake build. T3 extends the library globs so the default target compiles every module; the lakefile is shared with the landed scaffold.",
+      "changes": [
+        {
+          "item": "T3",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Tls/Policy.lean",
+            "tests/policy"
+          ],
+          "to": [
+            "Tls/Policy.lean",
+            "tests/policy",
+            "lakefile.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
     }
   ],
   "collector": "dag/tls-extraction",
@@ -256,7 +278,8 @@ tagged.
       ],
       "ownedPaths": [
         "Tls/Policy.lean",
-        "tests/policy"
+        "tests/policy",
+        "lakefile.lean"
       ],
       "profile": "Assurance",
       "workflow": "build-first",
