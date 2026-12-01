@@ -1,0 +1,340 @@
+import Tls.Config
+
+/-!
+The runtime-free TLS session: one handle over the OpenSSL bridge in `c/openssl.c`.
+
+A session owns no transport. The caller keeps its socket and moves bytes through the handle: `feed`
+hands received ciphertext to the session, `takeOutput` returns ciphertext the session wants sent,
+and `read`/`write` move plaintext. Nothing here opens, reads, or writes a socket, waits on one, or
+calls back into Lean, so a single-threaded carrier, a thread-pool executor, and plain blocking `IO`
+can all drive the same session. The library imports no concurrency runtime.
+
+A caller serialises every call on one session and drives one direction at a time; the native
+handle is not thread-safe and is not shared. `free` is the only release, and it may be called more
+than once. A call on a session that has been freed fails with an `IO.Error` naming the operation
+instead of reaching the released native handle.
+
+## Driving a session
+
+Every call that can make progress is non-blocking: it reports what the session needs next instead
+of waiting. A caller loop performs one call, sends whatever `takeOutput` returned, and only then
+waits for the peer.
+
+* Advance the handshake with `Session.handshake`. After *every* call, including `complete`, call
+  `Session.takeOutput` repeatedly until it returns an empty array. A completing handshake queues
+  the client's `Finished` flight, and a `wantOutput` call must be drained before the session is
+  called again.
+* `wantInput` means the handshake cannot advance until received ciphertext is passed to
+  `Session.feed`; `wantOutput` means it cannot advance until the ciphertext `takeOutput` returned
+  has been sent.
+* Once the handshake has completed, `read` and `write` report `wantRead`/`wantWrite` the same way:
+  feed the ciphertext that arrived, or send the ciphertext that was taken, and retry the call.
+* `Session.inputEof` tells the session that the transport ended. Call it once, after every received
+  byte has been fed. Only then can `read` tell the peer's `close_notify` from a stream that stopped
+  mid-way.
+* `Session.shutdown` starts this side's close: it queues the client's `close_notify`, which the
+  caller sends by draining `takeOutput`, and the peer's answering `close_notify` then reads as
+  `eof`.
+-/
+
+namespace Tls
+
+/-- The native session pointer, carried as a `USize`. It is produced only by `sctlsNew` and
+released only by `sctlsFree`. -/
+private abbrev Handle := USize
+
+/-- One handshake step. `complete` means the peer verified and the session is established;
+`wantInput` means more ciphertext must be fed before the handshake can advance; `wantOutput`
+means `takeOutput` has ciphertext that must be sent before it can advance. Neither want is an
+error, and the session reports no synthetic one for them. -/
+inductive HandshakeStep where
+  | complete
+  | wantInput
+  | wantOutput
+  deriving BEq, Repr
+
+/-- One read outcome. `data` is plaintext. `eof` is the peer's `close_notify` and never any other
+end of the transport, because a stream that ended without one is reported as `truncated`.
+`wantRead`/`wantWrite` mean the caller must feed ciphertext or send the ciphertext `takeOutput`
+returned before reading again. -/
+inductive ReadOutcome where
+  | data (bytes : ByteArray)
+  | eof
+  | wantRead
+  | wantWrite
+
+/-- One write outcome. `written count` accepts the leading `count` bytes of the offered buffer and
+is zero when the offset is already at its end; a short count is normal, not an error.
+`wantRead`/`wantWrite` mean the write cannot accept more until the caller feeds ciphertext or
+sends the ciphertext `takeOutput` returned. -/
+inductive WriteOutcome where
+  | written (bytes : USize)
+  | wantRead
+  | wantWrite
+
+/-- The operations a session supports. A command and its response are both indexed by this value,
+so a response is always the one its command asked for. -/
+inductive Op where
+  | handshake
+  | feed
+  | inputEof
+  | read
+  | write
+  | takeOutput
+  | negotiatedAlpn
+  | shutdown
+  | free
+
+/-- One operation a caller can ask a session to perform. Every carried value is a caller-visible
+argument: a ciphertext, a plaintext, a byte offset, or a read bound. The `USize` in `write` is an
+offset into the caller's buffer, never the native handle. -/
+inductive Command : Op → Type where
+  | handshake : Command .handshake
+  | feed (ciphertext : ByteArray) : Command .feed
+  | inputEof : Command .inputEof
+  | read (max : Nat) : Command .read
+  | write (plaintext : ByteArray) (offset : USize) : Command .write
+  | takeOutput : Command .takeOutput
+  | negotiatedAlpn : Command .negotiatedAlpn
+  | shutdown : Command .shutdown
+  | free : Command .free
+
+/-- The result of one operation, indexed by that operation so the response cannot be paired with
+the wrong command. A response carries only caller-visible data: plaintext, ciphertext, a protocol
+name, or an outcome. The `USize` inside a write outcome is an accepted byte count, never the
+native handle. -/
+inductive Response : Op → Type where
+  | handshaked (step : HandshakeStep) : Response .handshake
+  | fed : Response .feed
+  | inputEnded : Response .inputEof
+  | read (outcome : ReadOutcome) : Response .read
+  | wrote (outcome : WriteOutcome) : Response .write
+  | output (bytes : ByteArray) : Response .takeOutput
+  | alpn (protocol : Option String) : Response .negotiatedAlpn
+  | shutDown : Response .shutdown
+  | freed : Response .free
+
+/-! ## The bridge interface
+
+Each native entry point returns the result the bridge built, whose constructor tags match `Error`,
+`HandshakeStep`, `ReadOutcome`, and `WriteOutcome` in the order `c/openssl.c` documents. The
+arguments the bridge borrows are marked `@&`, as the C declarations are borrowed. -/
+
+@[extern "sctls_new"]
+private opaque sctlsNew (host : @& String) (caFile : @& Option String) (alpnCsv : @& String) :
+    IO (Except Error Handle)
+
+@[extern "sctls_handshake"]
+private opaque sctlsHandshake (handle : Handle) : IO (Except Error HandshakeStep)
+
+@[extern "sctls_feed"]
+private opaque sctlsFeed (handle : Handle) (ciphertext : @& ByteArray) :
+    IO (Except Error Unit)
+
+@[extern "sctls_input_eof"]
+private opaque sctlsInputEof (handle : Handle) : IO Unit
+
+@[extern "sctls_take_output"]
+private opaque sctlsTakeOutput (handle : Handle) : IO ByteArray
+
+@[extern "sctls_read"]
+private opaque sctlsRead (handle : Handle) (max : USize) : IO (Except Error ReadOutcome)
+
+@[extern "sctls_write"]
+private opaque sctlsWrite (handle : Handle) (plaintext : @& ByteArray) (offset : USize) :
+    IO (Except Error WriteOutcome)
+
+@[extern "sctls_alpn_selected"]
+private opaque sctlsAlpnSelected (handle : Handle) : IO (Option String)
+
+@[extern "sctls_shutdown"]
+private opaque sctlsShutdown (handle : Handle) : IO (Except Error Unit)
+
+@[extern "sctls_free"]
+private opaque sctlsFree (handle : Handle) : IO Unit
+
+/-! ## The session
+
+A session value is only a command dispatcher. The native state lives in a private `IO.Ref` that
+the dispatcher closes over, so eliminating a session exposes the dispatcher and nothing else: no
+`USize` handle and no mutable cell are reachable from a session value. -/
+
+/-- The native session's state: the bridge pointer and whether `free` has released it. The
+structure is private and only ever reachable through the dispatcher's closure. -/
+private structure State where
+  handle : Handle
+  released : Bool
+
+/-- One TLS session. The constructor is private, so `Session.new` is the only way to obtain one,
+and the only field is the private command dispatcher, which closes over the native state.
+Eliminating a session exposes that dispatcher — a function over the public `Command` and
+`Response` types — but never the pointer or the mutable cell behind it. `free` is the only
+release. -/
+structure Session where private mk ::
+  private step : (op : Op) → Command op → IO (Except Error (Response op))
+
+namespace Session
+
+/-- The largest plaintext chunk one read asks the bridge for. This is the bridge's own limit,
+applied here so a `Nat` larger than a machine word cannot wrap into a short (or zero) request. -/
+private def readLimit : Nat := 1024 * 1024
+
+/-- The native handle, or a loud failure naming the operation when the session was already freed.
+The caller contract is one caller per session, so the check and the native call that follows it
+cannot race. -/
+private def guardHandle (cell : IO.Ref State) (operation : String) : IO Handle := do
+  let state ← cell.get
+  if state.released then
+    throw <| IO.userError s!"Tls.Session.{operation}: the session was already freed"
+  else
+    pure state.handle
+
+/-- Release the native session. Idempotent: a released state is left alone, so a second call does
+nothing and never reaches the pointer again. -/
+private def release (cell : IO.Ref State) : IO Unit := do
+  let state ← cell.get
+  if state.released then
+    pure ()
+  else do
+    cell.set { state with released := true }
+    sctlsFree state.handle
+
+/-- The one dispatcher a session carries: run a command against the captured native state. Every
+command that acts on the bridge reads the state through `guardHandle`, so a released session is
+refused before any native call. -/
+private def stepOf (cell : IO.Ref State) :
+    (op : Op) → Command op → IO (Except Error (Response op))
+  | _, .handshake => do
+    match ← sctlsHandshake (← guardHandle cell "handshake") with
+    | .error error => pure (.error error)
+    | .ok step => pure (.ok (.handshaked step))
+  | _, .feed ciphertext => do
+    match ← sctlsFeed (← guardHandle cell "feed") ciphertext with
+    | .error error => pure (.error error)
+    | .ok _ => pure (.ok .fed)
+  | _, .inputEof => do
+    sctlsInputEof (← guardHandle cell "inputEof")
+    pure (.ok .inputEnded)
+  | _, .read max => do
+    let handle ← guardHandle cell "read"
+    let size := if max < readLimit then max else readLimit
+    match ← sctlsRead handle (USize.ofNat size) with
+    | .error error => pure (.error error)
+    | .ok outcome => pure (.ok (.read outcome))
+  | _, .write plaintext offset => do
+    match ← sctlsWrite (← guardHandle cell "write") plaintext offset with
+    | .error error => pure (.error error)
+    | .ok outcome => pure (.ok (.wrote outcome))
+  | _, .takeOutput => do
+    let bytes ← sctlsTakeOutput (← guardHandle cell "takeOutput")
+    pure (.ok (.output bytes))
+  | _, .negotiatedAlpn => do
+    let protocol ← sctlsAlpnSelected (← guardHandle cell "negotiatedAlpn")
+    pure (.ok (.alpn protocol))
+  | _, .shutdown => do
+    match ← sctlsShutdown (← guardHandle cell "shutdown") with
+    | .error error => pure (.error error)
+    | .ok _ => pure (.ok .shutDown)
+  | _, .free => do
+    release cell
+    pure (.ok .freed)
+
+/-- Report a refusal a command with no failure path cannot produce. The dispatcher carries the
+session's refusal type uniformly, so these wrappers need the branch even though `stepOf` never
+reaches it; it fails loudly rather than dropping a refusal. -/
+private def unexpectedRefusal (operation : String) (error : Error) : IO α :=
+  throw <| IO.userError s!"Tls.Session.{operation}: unexpected refusal {reprStr error}"
+
+/-- Open a session for `cfg`. The ALPN offer is encoded first, so an entry the bridge's
+comma-separated form cannot carry is refused as `setup` before any native state is allocated. The
+remaining refusals are the bridge's own: a `caFile` path where no file exists is `setup`, an
+existing file that cannot be loaded is `caFile`, an empty host is `setup`, and a value carrying an
+embedded NUL is `setup` because the C entry points cannot represent it without truncating it. -/
+def new (cfg : Config) : IO (Except Error Session) := do
+  match cfg.alpnCsv with
+  | .error error => pure (.error error)
+  | .ok alpnCsv =>
+    match ← sctlsNew cfg.host cfg.caFile alpnCsv with
+    | .error error => pure (.error error)
+    | .ok handle =>
+      let cell ← IO.mkRef ({ handle := handle, released := false } : State)
+      pure (.ok { step := stepOf cell })
+
+/-- One handshake step. The caller drives it in a loop, draining `takeOutput` after every call and
+feeding received ciphertext between calls. `complete` means the peer verified and the session is
+established; it is not the only step that queues output, hence the drain on every step. -/
+def handshake (s : Session) : IO (Except Error HandshakeStep) := do
+  match ← s.step .handshake .handshake with
+  | .error error => pure (.error error)
+  | .ok (.handshaked step) => pure (.ok step)
+
+/-- Hand received ciphertext to the session, in transport order. Every byte the caller receives
+goes here before `handshake` or `read` is called again. -/
+def feed (s : Session) (ciphertext : ByteArray) : IO (Except Error Unit) := do
+  match ← s.step .feed (.feed ciphertext) with
+  | .error error => pure (.error error)
+  | .ok .fed => pure (.ok ())
+
+/-- Report that the transport has ended, once, after every received byte has been fed. Without it
+an idle session would wait for input forever; with it, `read` accepts the peer's `close_notify` as
+`eof` and refuses a stream that ended without one as `truncated`. Setting the end is idempotent
+and cannot fail. -/
+def inputEof (s : Session) : IO Unit := do
+  match ← s.step .inputEof .inputEof with
+  | .ok .inputEnded => pure ()
+  | .error error => unexpectedRefusal "inputEof" error
+
+/-- Read up to `max` bytes of plaintext without blocking. `data` carries the bytes, `eof` is the
+peer's `close_notify` and nothing else, and `wantRead`/`wantWrite` mean the caller must feed
+ciphertext or send output before reading again. A want is progress, not an error, so it is never
+reported as a synthetic `Error`. A `max` of zero asks for nothing and reports `wantRead`. -/
+def read (s : Session) (max : Nat) : IO (Except Error ReadOutcome) := do
+  match ← s.step .read (.read max) with
+  | .error error => pure (.error error)
+  | .ok (.read outcome) => pure (.ok outcome)
+
+/-- Encrypt `plaintext` from `offset` without blocking, and report how many leading bytes the
+session accepted. A partial `written count` is normal: the caller advances `offset` by that count
+and retries with the same array, which is not copied. `written 0` means the offset is already at
+the array's end, so the whole buffer has been handed over. `wantRead`/`wantWrite` mean the write
+cannot accept more until the caller feeds ciphertext or sends output. -/
+def write (s : Session) (plaintext : ByteArray) (offset : USize) :
+    IO (Except Error WriteOutcome) := do
+  match ← s.step .write (.write plaintext offset) with
+  | .error error => pure (.error error)
+  | .ok (.wrote outcome) => pure (.ok outcome)
+
+/-- Ciphertext the session wants sent, in order, as one array. Call it repeatedly until it returns
+an empty array: one call may not be everything the session has queued, and draining after every
+other call keeps the session from waiting on bytes the caller never sends. -/
+def takeOutput (s : Session) : IO ByteArray := do
+  match ← s.step .takeOutput .takeOutput with
+  | .ok (.output bytes) => pure bytes
+  | .error error => unexpectedRefusal "takeOutput" error
+
+/-- The protocol the peer selected, or `none` when it selected nothing, including a peer that
+ignored the ALPN extension. Only a selection the handshake accepted is reported. -/
+def negotiatedAlpn (s : Session) : IO (Option String) := do
+  match ← s.step .negotiatedAlpn .negotiatedAlpn with
+  | .ok (.alpn protocol) => pure protocol
+  | .error error => unexpectedRefusal "negotiatedAlpn" error
+
+/-- Start this side's close, queueing the client's `close_notify` for `takeOutput`. A first call
+normally reports success while waiting for the peer's `close_notify`, and a want-read or want-write
+is likewise reported as success; the caller drains output and continues until `read` reports `eof`.
+A refusal is reported rather than claiming a `close_notify` that was not produced. -/
+def shutdown (s : Session) : IO (Except Error Unit) := do
+  match ← s.step .shutdown .shutdown with
+  | .error error => pure (.error error)
+  | .ok .shutDown => pure (.ok ())
+
+/-- Release the native session. Idempotent: a second call does nothing. Calls after it fail with an
+`IO.Error` naming the operation, so the released pointer is never reached. -/
+def free (s : Session) : IO Unit := do
+  match ← s.step .free .free with
+  | .ok .freed => pure ()
+  | .error error => unexpectedRefusal "free" error
+
+end Session
+
+end Tls
