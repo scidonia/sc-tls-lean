@@ -1,0 +1,67 @@
+/-!
+The configuration of one TLS session and the refusals a session can report.
+
+A `Config` names the peer identity a session verifies, an optional certificate-authority file added
+to the platform trust store, and the ALPN protocols offered for the session. Verification is not
+configurable: a session either completes with a verified peer or fails with the check that refused
+it, which is what `Error` names.
+
+`Error` mirrors the constructor order in `c/openssl.c`, and that order is the tag order the bridge
+uses to build its results, so the two declarations must stay in step. A session propagates a bridge
+refusal unchanged: `setup` is a configuration step refused before the handshake, while `caFile` is
+a certificate-authority file that exists but could not be loaded.
+
+The ALPN offer reaches the bridge as one comma-separated string, so `Config.alpnCsv` is where that
+encoding is decided. It refuses an entry that is empty or contains a comma as `setup`, because the
+bridge would otherwise read such an entry as two protocols, or as no offer at all.
+-/
+
+namespace Tls
+
+/-- Why a session refused a call. The constructor order is the native tag order of `c/openssl.c`:
+
+* `caFile`: the configured certificate-authority file could not be loaded
+* `untrustedCa`: the peer's chain did not verify to a trusted anchor
+* `hostnameMismatch`: the peer's certificate does not name the configured host
+* `protocolVersion`: the peer does not speak TLS 1.2 or later
+* `truncated`: the transport ended without the peer's `close_notify`
+* `record`: the TLS record layer failed
+* `allocation`: native state could not be allocated
+* `setup`: a configuration step before the handshake was refused
+* `handshake`: the handshake failed for a reason not classified above -/
+inductive Error where
+  | caFile
+  | untrustedCa
+  | hostnameMismatch
+  | protocolVersion
+  | truncated
+  | record
+  | allocation
+  | setup
+  | handshake
+  deriving BEq, Repr
+
+/-- One session's configuration. `host` is both the name the peer's certificate must carry and the
+SNI name the session sends; an IP literal is verified as an address and is sent without SNI.
+`caFile` is added to the platform trust store rather than replacing it, so a private authority
+extends the platform roots. `alpn` is the offered protocol list, in preference order. -/
+structure Config where
+  /-- The peer identity the certificate is verified against. -/
+  host : String
+  /-- A certificate-authority file added to the platform trust store. -/
+  caFile : Option String := none
+  /-- The ALPN protocols offered for the session, in preference order. -/
+  alpn : Array String := #[]
+
+/-- The bridge's comma-separated ALPN offer for this configuration. An empty list configures no
+extension. An empty entry, or an entry containing a comma, is refused as `setup`: the bridge reads
+the string as a comma-separated list, so such an entry would otherwise become two protocols, or —
+for a lone empty entry — no offer at all. -/
+def Config.alpnCsv (cfg : Config) : Except Error String :=
+  if cfg.alpn.any (fun entry => entry.isEmpty || entry.contains ',') then
+    .error .setup
+  else
+    .ok (Array.foldl
+      (fun csv entry => if csv.isEmpty then entry else csv ++ "," ++ entry) "" cfg.alpn)
+
+end Tls
