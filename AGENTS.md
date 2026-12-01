@@ -3,19 +3,56 @@
 ## Toolchain
 
 - Run every command that needs the toolchain through the flake, never an activated shell:
-  `nix develop -c lake build`, `nix develop -c lake exe <name>`, and
-  `nix develop -c bash <scenario command>`. The shell provides the official Lean release that
+  `nix develop "path:$PWD" -c lake build`, `nix develop "path:$PWD" -c lake exe <name>`, and
+  `nix develop "path:$PWD" -c bash <scenario command>`. The shell provides the official Lean release that
   `lean-toolchain` names (4.35.0), `cc`, and OpenSSL's headers and libraries. Where the flake
   cannot be built, run the same commands with the toolchain `lean-toolchain` names and say which
   of the two ran.
-- `nix develop -c lake build` builds the `Tls` library, which is the default target. An
-  executable is built on demand, by name (`nix develop -c lake build <exe>` or
-  `nix develop -c lake exe <exe>`), and its module is compiled only then. The manifest declares
-  executables whose modules and native bridge arrive with later work, so a checkout that has none
-  of those sources still builds the default target.
+- `nix develop "path:$PWD" -c lake build` builds the `Tls` library, which is the default target. The library
+  target is the root module `Tls` plus the modules it imports (`Tls.Config`, `Tls.Session`) and the
+  explicitly listed `Tls.Policy`; `Tls/Test/Main.lean` and everything under `tests/` are outside
+  that target. An executable is built on demand, by name (`nix develop "path:$PWD" -c lake build tls-contract`
+  or `nix develop "path:$PWD" -c lake exe tls-contract`), and its module is compiled only then.
 - `lake build` is compilation evidence: the package loads and its Lean modules elaborate. It is
   not evidence that a session, a handshake, or a peer exchange behaves as claimed, and it
   exercises no OpenSSL call.
+- The commands that produce the evidence are:
+  - `nix develop "path:$PWD" -c lake exe tls-contract` — S1. A bare invocation runs `tests/suite/run.sh` and
+    exits with its status.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh` — S1, the full suite from the shell. It runs S6, S7,
+    S9, and C5 directly and then the unchanged bridge driver as its own group.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S9-session` — S9 only: sets up the loopback
+    echo peer and runs the single public-session case. An unknown filtered case name exits 2.
+  - `nix develop "path:$PWD" -c bash tests/bridge/run.sh` — C1–C8, the bridge contracts and their same-run
+    positive controls.
+  - `nix develop "path:$PWD" -c bash tests/bridge/run.sh --valgrind` — the bridge run under memcheck plus the
+    64-exchange leak loop.
+  - `nix develop "path:$PWD" -c lake env lean tests/policy/Check.lean` — P1, the policy transition control.
+
+## Scenario IDs
+
+- `S1` — the full suite: one verdict per case and a nonzero aggregate on any mismatch.
+- `S2` — C2 `untrustedCa` and C2-trusted, changing only the client's trust configuration.
+- `S3` — C3 `hostnameMismatch` and C3-name-match, changing only the verified host name.
+- `S4` — C6-h2 uses client offer `h2,http/1.1` with peer selection `h2`; C6-none uses client offer `h2`
+  with peer offer `http/1.1`, so no protocol is selected.
+- `S5` — C7-close and C7-truncated, changing only whether the peer sends `close_notify`.
+- `S6` — `S6-stall`: the public `Tls.Session` reports `wantRead` for a silent echo peer.
+- `S7` — `S7-write-order`: the public write accepts a short prefix, resumes at `offset + count`,
+  and the peer's echo matches the exact 40,000-byte payload in order.
+- `S8` — `C5`: a readable CA file is accepted, an absent path is refused as `setup` (explicit
+  `--ca-absent` or the derived `<ca>.absent`), and a mode-000 file is refused as `caFile`.
+- `S9` — `S9-session`: the public session completes a handshake, reports the negotiated ALPN
+  protocol, reads `wantRead`, accepts a positive short write of the 40,000-byte payload and resumes
+  at `offset + count`, reads the exact ordered echo and a clean `eof`, releases with `free`, and
+  refuses a call after release.
+- `FC1` — not shipped: C5 preflight and trust-anchor path classification.
+- `FC2` — not shipped: Valgrind missing, malformed, duplicate, and valid count controls.
+- `FC3` — not shipped: successful-child stderr suppression.
+- `FC4` — not shipped: cleanup failure and retained-path reporting.
+- `P1` — the policy transition control: every event sequence up to length four, terminal
+  absorption, and the close-start and transport-end detector controls. The kernel-checked
+  invariants admit only the axioms listed under Behavior.
 
 ## Behavior
 
@@ -23,9 +60,19 @@
   whose certificate the control's trust configuration accepts, a peer whose certificate it must
   refuse, and, where ALPN is configured, a peer that negotiates the protocol. A build, an import,
   or a type check cannot stand in for that evidence.
-- A runtime-free session is established by running it from a carrier that imports no concurrency
-  runtime (`LeanIn`, `Std.Async`, or any other) and observing a peer exchange, not by reading the
-  session's imports.
+- The library target's import closure contains no `LeanIn` and no `Std.Async`. The suite carrier
+  `Tls/Test/Main.lean` is outside that target and imports `Std.Async.TCP` and `Std.Async.Timer`
+  only to move bytes to the peer; its peer exchange is behavioral evidence for the session's
+  protocol, not runtime-freedom evidence.
+- The suite generates its credentials under a temporary directory and runs the independent
+  OpenSSL peer fixture `fixtures/bridge/peer.c` on `127.0.0.1`. No private key is committed and no
+  public network service is used.
+- The kernel-checked `Tls.Policy` invariants depend only on the axioms `Classical.choice`,
+  `Quot.sound`, and `propext`. No axiom outside that set is admitted without a stated reason;
+  `tests/policy/Check.lean` currently rejects every other axiom, including `sorryAx`.
+- The standalone fail-closed control runner was dropped, and FC1–FC4 are not shipped. The stderr
+  family lacked an affirmative control for its `C5 ok` suppression detector; the cleanup family
+  did not affirm path absence while the path was still present.
 - When a scenario exists, its file lives in this repository under `tests/`, and the command that
   runs it is recorded here with the scenario's ID. An executable check drives a public executable,
   names the actor and the boundary, and asserts its own outcome. It uses peers it starts itself or
