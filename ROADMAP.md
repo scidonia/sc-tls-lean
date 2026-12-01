@@ -51,12 +51,12 @@ inductive ReadOutcome
   | wantWrite
 
 inductive WriteOutcome
-  | written (count : Nat)
+  | written (count : USize)
   | wantRead
   | wantWrite
 
 def Session.read (s : Session) (max : Nat) : IO (Except Error ReadOutcome)
-def Session.write (s : Session) (plaintext : ByteArray) (offset : Nat := 0) : IO (Except Error WriteOutcome)
+def Session.write (s : Session) (plaintext : ByteArray) (offset : USize := 0) : IO (Except Error WriteOutcome)
 def Session.takeOutput (s : Session) : IO ByteArray
 def Session.negotiatedAlpn (s : Session) : IO (Option String)
 def Session.shutdown (s : Session) : IO (Except Error Unit)
