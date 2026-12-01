@@ -22,10 +22,11 @@ package tls where
   licenseFiles := #["LICENSE", "NOTICE"]
   fixedToolchain := true
 
-/-- The session library. Its root module is `Tls`; modules are added to the globs as they land. -/
+/-- The session library. Its root module is `Tls`; a module the root imports is built through it, and a
+-- library module no root imports is listed here explicitly. Test modules stay out of this target. -/
 @[default_target]
 lean_lib Tls where
-  globs := #[.one `Tls, .submodules `Tls]
+  globs := #[.one `Tls, .one `Tls.Policy]
 
 /-- The OpenSSL bridge: `c/openssl.c` compiled and archived by Lake rather than by the dev shell, so
 editing the C source rebuilds the object and relinks everything that uses it. The bridge owns no
