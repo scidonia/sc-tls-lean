@@ -1,9 +1,10 @@
 /-
-  The native bridge's contract suite.
+  The TLS conformance suite: the native bridge and the public session.
 
-  This module declares the Lean side of `c/openssl.c` and drives it against a local peer. The bridge under test
-  owns no socket: it moves buffers through memory BIOs. This suite is the carrier, so it opens the transport
-  itself with the socket client the toolchain provides and hands the ciphertext to the bridge. The driver starts
+  This module declares the Lean side of `c/openssl.c` and drives the bridge, and the public `Tls.Session` over
+  it, against a local peer. The bridge under test owns no socket: it moves buffers through memory BIOs. This
+  suite is the carrier, so it opens the transport itself with the socket client the toolchain provides and
+  hands the ciphertext to the bridge. The driver starts
   the peer on `127.0.0.1:<port>` and passes that port as `--peer-port`; the suite connects there, sends the
   session's output, and feeds what it receives. A receive reports the bytes that have arrived, and it reports
   none once the peer has ended the transport, which is the only transport end the suite observes.
@@ -14,8 +15,9 @@
   it. The peer listens on the loopback address in every case. `C5`, `C6-validation`, and `C8` need no
   peer, and take no `--peer-port`.
 
-  The suite prints exactly one line per invocation on standard output, `<case> ok` or
-  `<case> FAIL: <reason>`, and exits zero only when the case passed. Its cases are:
+  A `--case` invocation prints exactly one line on standard output, `<case> ok` or
+  `<case> FAIL: <reason>`, and exits zero only when the case passed. A bare invocation runs
+  `tests/suite/run.sh`, the full suite, and exits with its status. The cases are:
 
     C1            a trusted peer: the handshake completes, a write is accepted, plaintext is read, the
                   client's queued close_notify is sent, and the peer's answering close_notify ends the
@@ -27,7 +29,8 @@
     C4            a peer that speaks only TLS 1.0 is refused as `protocolVersion`
     C4-compatible a peer capped at TLS 1.2 with the same credentials completes a verified exchange
     C5            a readable CA file is accepted; a path where no file exists is refused as `setup`, and an
-                  existing unreadable file is refused as `caFile`, both before any handshake
+                  existing unreadable file is refused as `caFile`, both before any handshake. The absent
+                  path is `--ca-absent` when passed, otherwise the CA path with `.absent` appended
     C6-h2         a peer selecting `h2` reports `some "h2"` for the client's `h2,http/1.1` offer
     C6-none       a peer offering only `http/1.1` completes and reports none for the client's `h2` offer
     C6-validation the handshake's ALPN membership decision on wire offers and raw selections: only a selection
@@ -36,6 +39,12 @@
     C7-truncated  a peer that sends plaintext and drops the transport reads as plaintext then `truncated`
     C8            repeated create/use/free cycles, a `caFile` refusal for an unreadable CA file, and
                   `setup` refusals for a host, CA path, or ALPN list carrying an embedded NUL
+    S6-stall      the public session completes a handshake against a silent echo peer and reports `wantRead`
+    S7-write-order the public session accepts a partial write, resumes at the accepted count, and the peer's
+                  echo matches the exact plaintext payload in order
+    S9-session    the public session negotiates ALPN, reads `wantRead`, accepts a positive short write and
+                  resumes it, reads the exact ordered echo, shuts down to a clean `eof`, releases with
+                  `free`, and refuses a call after release
 
   Each peer-specific refusal is paired with an affirmative control that differs from it in exactly one input,
   inside the same driver run: `C2-trusted` for `C2` (only client trust changes), `C3-name-match` for `C3` (only
@@ -46,14 +55,16 @@
 
   The socket in this module belongs to the test only. It is `Std.Async.TCP`'s client, the socket the toolchain
   provides, used to move bytes between this process and the peer the driver starts. The bridge under test keeps
-  its transport in memory BIOs, so the asynchronous client is the test carrier's; this probe observes the
-  bridge's protocol behavior and does not establish the library's own runtime requirements.
+  its transport in memory BIOs, so the asynchronous client is the test carrier's. This module is outside the
+  library target, whose import closure contains no `LeanIn` and no `Std.Async`; the peer exchange here is
+  behavioral evidence for the session's protocol, not runtime-freedom evidence.
 
   The declarations below are the bridge's Lean interface; the constructor order in `c/openssl.c` matches them.
 -/
 
 import Std.Async.TCP
 import Std.Async.Timer
+import Tls.Session
 
 /-! ## The bridge interface
 
@@ -173,6 +184,8 @@ private structure Options where
   caseName : String := ""
   ca : Option String := none
   caUnreadable : Option String := none
+  /-- A path where no CA file exists; `C5` derives `<ca>.absent` when this is not passed. -/
+  caAbsent : Option String := none
   peerPort : Option String := none
   /-- The ALPN offer the driver passes for the client's session; the C6 cases configure exactly this value. -/
   clientAlpn : Option String := none
@@ -410,6 +423,8 @@ private partial def parseOptions (args : List String) (options : Options) :
         parseOptions rest { options with ca := some value }
       else if flag == "--ca-unreadable" then
         parseOptions rest { options with caUnreadable := some value }
+      else if flag == "--ca-absent" then
+        parseOptions rest { options with caAbsent := some value }
       else if flag == "--peer-port" then
         parseOptions rest { options with peerPort := some value }
       else if flag == "--client-alpn" then
@@ -509,10 +524,11 @@ private def expectCaRefusal (path : String) (expected : BridgeError) (what : Str
       else
         return some s!"setup refused {what} with {error.describe}, expected {expected.describe}"
 
-/-- C5: the readable trust anchor is accepted and the `--ca-unreadable` path is refused as `caFile`. The path
-    reaches setup unchanged, so a path where no file exists is classified by the bridge itself: it is refused
-    as `setup` instead, and the diagnostic names the path, the refusal it observed, and the `caFile` refusal
-    it expected. Every check runs even when an earlier one fails. -/
+/-- C5: the readable trust anchor is accepted, a path where no file exists is refused as `setup`, and an
+    existing unreadable file is refused as `caFile`, all before any handshake. The absent path is
+    `--ca-absent` when passed, otherwise the CA path with `.absent` appended; the case refuses to proceed if
+    that path exists. Every check runs even when an earlier one fails, and the diagnostic names the path, the
+    refusal it observed, and the refusal it expected. -/
 private def caseC5 (options : Options) : IO CaseResult := do
   let ca ← match requireCa options with
     | .ok ca => pure ca
@@ -520,10 +536,18 @@ private def caseC5 (options : Options) : IO CaseResult := do
   let unreadable ← match options.caUnreadable with
     | some path => pure path
     | none => return .fail "C5 needs --ca-unreadable <path to the unreadable CA file>"
+  let absent ← match options.caAbsent with
+    | some path => pure path
+    | none => pure (ca ++ ".absent")
+  if ← (System.FilePath.mk absent).pathExists then
+    return .fail s!"the absent CA path {absent} exists; pass --ca-absent <a path where no file exists>"
   let mut reasons : List String := []
   match ← sctlsNew fixtureHost (some ca) "" with
-  | .error error => reasons := reasons ++ [s!"setup refused the readable CA file with {error.describe}"]
+  | .error error => reasons := reasons ++ [s!"setup refused the readable CA file at {ca} with {error.describe}"]
   | .ok session => sctlsFree session
+  match ← expectCaRefusal absent .setup s!"the absent CA path at {absent}" with
+  | some reason => reasons := reasons ++ [reason]
+  | none => pure ()
   match ← expectCaRefusal unreadable .caFile s!"the CA path at {unreadable}" with
   | some reason => reasons := reasons ++ [reason]
   | none => pure ()
@@ -715,6 +739,272 @@ private def caseC6Validation (_options : Options) : IO CaseResult := do
   else
     return .fail (joinReasons reasons)
 
+/-! ## Public session cases
+
+The cases below drive `Tls.Session`, the library's public handle, rather than the bridge's opaque pointer. The
+test still owns the socket and moves ciphertext between it and the session, so the peer exchange is the same
+boundary the bridge cases use. -/
+
+/-- The public session's refusal name, for the one-line result. -/
+private def describeSessionError : Tls.Error → String
+  | .caFile => "caFile"
+  | .untrustedCa => "untrustedCa"
+  | .hostnameMismatch => "hostnameMismatch"
+  | .protocolVersion => "protocolVersion"
+  | .truncated => "truncated"
+  | .record => "record"
+  | .allocation => "allocation"
+  | .setup => "setup"
+  | .handshake => "handshake"
+
+/-- Open the public session for the fixture host, the case's trust anchor, and `alpn`. -/
+private def openSession (options : Options) (alpn : Array String) :
+    IO (Except String Tls.Session) := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .error message
+  match ← Tls.Session.new { host := fixtureHost, caFile := some ca, alpn := alpn } with
+  | .error error => return .error s!"setup was refused with {describeSessionError error}"
+  | .ok session => return .ok session
+
+/-- Send every ciphertext chunk the public session has produced, until it reports none. -/
+private partial def drainSessionOutput (session : Tls.Session) (peer : Peer) (fuel : Nat) :
+    IO Unit := do
+  if fuel = 0 then
+    throw (IO.userError "the session kept producing ciphertext")
+  let bytes ← Tls.Session.takeOutput session
+  if bytes.isEmpty then
+    pure ()
+  else do
+    peer.send bytes
+    drainSessionOutput session peer (fuel - 1)
+
+private inductive SessionHandshake where
+  | complete
+  | refused (error : Tls.Error)
+  | stuck (reason : String)
+
+/-- Drive the public handshake, feeding what the peer sends and sending what it wants. -/
+private partial def pumpSessionHandshake (session : Tls.Session) (peer : Peer)
+    (inputEnded : Bool) (fuel : Nat) : IO SessionHandshake := do
+  if fuel = 0 then
+    return .stuck "the handshake did not complete"
+  match ← Tls.Session.handshake session with
+  | .error error => return .refused error
+  | .ok .complete => do
+      drainSessionOutput session peer pumpFuel
+      return .complete
+  | .ok .wantOutput => do
+      drainSessionOutput session peer pumpFuel
+      pumpSessionHandshake session peer inputEnded (fuel - 1)
+  | .ok .wantInput => do
+      drainSessionOutput session peer pumpFuel
+      if inputEnded then
+        return .stuck "the handshake wants input after the transport ended"
+      match ← peer.recv with
+      | some bytes =>
+          match ← Tls.Session.feed session bytes with
+          | .error error => return .refused error
+          | .ok _ => pumpSessionHandshake session peer inputEnded (fuel - 1)
+      | none => do
+          Tls.Session.inputEof session
+          pumpSessionHandshake session peer true (fuel - 1)
+
+private inductive SessionRead where
+  | clean
+  | refused (error : Tls.Error)
+  | stuck (reason : String)
+
+/-- Read plaintext until the peer's close_notify ends the stream, accumulating every chunk in order. -/
+private partial def readSessionToEnd (session : Tls.Session) (peer : Peer) (inputEnded : Bool)
+    (received : ByteArray) (fuel : Nat) : IO (ByteArray × SessionRead) := do
+  if fuel = 0 then
+    return (received, .stuck "the read did not reach an end")
+  match ← Tls.Session.read session readChunk.toNat with
+  | .error error => return (received, .refused error)
+  | .ok .eof => return (received, .clean)
+  | .ok (.data bytes) => do
+      drainSessionOutput session peer pumpFuel
+      readSessionToEnd session peer inputEnded (received ++ bytes) (fuel - 1)
+  | .ok .wantWrite => do
+      drainSessionOutput session peer pumpFuel
+      readSessionToEnd session peer inputEnded received (fuel - 1)
+  | .ok .wantRead => do
+      drainSessionOutput session peer pumpFuel
+      if inputEnded then
+        return (received, .stuck "the read wants input after the transport ended")
+      match ← peer.recv with
+      | some bytes =>
+          match ← Tls.Session.feed session bytes with
+          | .error error => return (received, .refused error)
+          | .ok _ => readSessionToEnd session peer inputEnded received (fuel - 1)
+      | none => do
+          Tls.Session.inputEof session
+          readSessionToEnd session peer true received (fuel - 1)
+
+/-- Write `plaintext` from `offset`, draining output after every step. The result carries the first accepted
+    count, so the caller can see that the bridge accepted a short prefix and the write resumed at
+    `offset + count`. -/
+private partial def writeSessionAll (session : Tls.Session) (peer : Peer) (plaintext : ByteArray)
+    (offset : USize) (first : Option USize) (fuel : Nat) :
+    IO (Except String (Option USize)) := do
+  if offset ≥ plaintext.size.toUSize then
+    return .ok first
+  if fuel = 0 then
+    return .error "the write did not accept the buffer"
+  match ← Tls.Session.write session plaintext offset with
+  | .error error => return .error s!"the write was refused with {describeSessionError error}"
+  | .ok (.written count) => do
+      drainSessionOutput session peer pumpFuel
+      if count = 0 then
+        return .error "the write accepted no bytes before the buffer ended"
+      let firstCount := match first with
+        | none => some count
+        | some previous => some previous
+      writeSessionAll session peer plaintext (offset + count) firstCount (fuel - 1)
+  | .ok .wantWrite => do
+      drainSessionOutput session peer pumpFuel
+      writeSessionAll session peer plaintext offset first (fuel - 1)
+  | .ok .wantRead => do
+      drainSessionOutput session peer pumpFuel
+      match ← peer.recv with
+      | some bytes =>
+          match ← Tls.Session.feed session bytes with
+          | .error error => return .error s!"the feed was refused with {describeSessionError error}"
+          | .ok _ => writeSessionAll session peer plaintext offset first (fuel - 1)
+      | none => do
+          Tls.Session.inputEof session
+          writeSessionAll session peer plaintext offset first (fuel - 1)
+
+/-- The 40,000-byte payload is a sequence of two-byte position counters, so a dropped or reordered range
+    cannot compare equal to the expected order. -/
+private def orderedPayload : ByteArray :=
+  ByteArray.mk (Array.range 40000 |>.map (fun index =>
+    let position := index / 2
+    if index % 2 = 0 then
+      UInt8.ofNat ((position / 256) % 256)
+    else
+      UInt8.ofNat (position % 256)))
+
+/-- The ALPN offer the public cases configure, in preference order. -/
+private def sessionAlpnOffer (options : Options) : Except String (Array String) := do
+  let offer ← requireClientAlpn options
+  pure (offer.splitOn ",").toArray
+
+/-- S6-stall: after the handshake the echo peer has no application data, so a public read reports
+    `wantRead` rather than blocking or inventing an end. -/
+private def caseS6Stall (options : Options) : IO CaseResult := do
+  withPeer options fun peer => do
+    let session ← match ← openSession options #[] with
+      | .ok session => pure session
+      | .error message => return .fail message
+    try
+      match ← pumpSessionHandshake session peer false pumpFuel with
+      | .refused error => return .fail s!"the handshake was refused with {describeSessionError error}"
+      | .stuck reason => return .fail reason
+      | .complete =>
+          match ← Tls.Session.read session 1024 with
+          | .error error => return .fail s!"the read was refused with {describeSessionError error}"
+          | .ok .wantRead => return .pass
+          | .ok .wantWrite => return .fail "the read asked to write before the peer sent data"
+          | .ok (.data _) => return .fail "the read returned plaintext before the peer sent data"
+          | .ok .eof => return .fail "the read reported an end before the peer sent data"
+    finally
+      Tls.Session.free session
+
+/-- S7-write-order: the first write accepts a short prefix; resuming at `offset + count` hands over the whole
+    payload, and the peer's echo returns exactly that payload in order before its close_notify. -/
+private def caseS7WriteOrder (options : Options) : IO CaseResult := do
+  withPeer options fun peer => do
+    let session ← match ← openSession options #[] with
+      | .ok session => pure session
+      | .error message => return .fail message
+    try
+      match ← pumpSessionHandshake session peer false pumpFuel with
+      | .refused error => return .fail s!"the handshake was refused with {describeSessionError error}"
+      | .stuck reason => return .fail reason
+      | .complete =>
+          match ← writeSessionAll session peer orderedPayload 0 none pumpFuel with
+          | .error reason => return .fail reason
+          | .ok none => return .fail "the write accepted no bytes"
+          | .ok (some first) =>
+              if first.toNat >= orderedPayload.size then
+                return .fail s!"the first write accepted {first.toNat} of {orderedPayload.size} bytes; no short write was observed"
+              match ← Tls.Session.shutdown session with
+              | .error error => return .fail s!"the shutdown was refused with {describeSessionError error}"
+              | .ok _ => do
+                  drainSessionOutput session peer pumpFuel
+                  let (received, stop) ← readSessionToEnd session peer false ByteArray.empty pumpFuel
+                  match stop with
+                  | .clean =>
+                      if received.toList == orderedPayload.toList then
+                        return .pass
+                      else
+                        return .fail s!"the peer echoed {received.size} bytes that did not match the {orderedPayload.size}-byte payload in order"
+                  | .refused error => return .fail s!"the read was refused with {describeSessionError error}"
+                  | .stuck reason => return .fail reason
+    finally
+      Tls.Session.free session
+
+/-- S9-session: the public session negotiates `h2`, reports `wantRead` while the echo peer is silent, accepts
+    a positive short write of the 40,000-byte payload, resumes at `offset + count`, reads the exact ordered
+    echo and a clean end, releases, and refuses a call after release. -/
+private def caseS9Session (options : Options) : IO CaseResult := do
+  let offered ← match sessionAlpnOffer options with
+    | .ok offered => pure offered
+    | .error message => return .fail message
+  withPeer options fun peer => do
+    let session ← match ← openSession options offered with
+      | .ok session => pure session
+      | .error message => return .fail message
+    try
+      match ← pumpSessionHandshake session peer false pumpFuel with
+      | .refused error => return .fail s!"the handshake was refused with {describeSessionError error}"
+      | .stuck reason => return .fail reason
+      | .complete => do
+          let selected ← Tls.Session.negotiatedAlpn session
+          if selected != some "h2" then
+            return .fail s!"negotiated {describeOption selected}, expected some h2"
+          match ← Tls.Session.read session 1024 with
+          | .error error => return .fail s!"the read was refused with {describeSessionError error}"
+          | .ok .wantRead =>
+              match ← writeSessionAll session peer orderedPayload 0 none pumpFuel with
+              | .error reason => return .fail reason
+              | .ok none => return .fail "the write accepted no bytes"
+              | .ok (some first) =>
+                  if first.toNat = 0 then
+                    return .fail s!"the first write accepted no bytes of {orderedPayload.size}"
+                  if first.toNat >= orderedPayload.size then
+                    return .fail s!"the first write accepted {first.toNat} of {orderedPayload.size} bytes; no short write was observed"
+                  match ← Tls.Session.shutdown session with
+                  | .error error => return .fail s!"the shutdown was refused with {describeSessionError error}"
+                  | .ok _ => do
+                      drainSessionOutput session peer pumpFuel
+                      let (received, stop) ← readSessionToEnd session peer false ByteArray.empty pumpFuel
+                      match stop with
+                      | .clean =>
+                          if received.toList != orderedPayload.toList then
+                            return .fail s!"the peer echoed {received.size} bytes that did not match the {orderedPayload.size}-byte payload in order"
+                          Tls.Session.free session
+                          Tls.Session.free session
+                          let refused ← try
+                              let _ ← Tls.Session.read session 1
+                              pure false
+                            catch error =>
+                              let message := IO.Error.toString error
+                              pure (message.contains "Tls.Session.read" && message.contains "already freed")
+                          if refused then
+                            return .pass
+                          else
+                            return .fail "a call after free did not fail with the operation-naming error"
+                      | .refused error => return .fail s!"the read was refused with {describeSessionError error}"
+                      | .stuck reason => return .fail reason
+          | .ok .wantWrite => return .fail "the read asked to write while the peer was silent"
+          | .ok (.data _) => return .fail "the read returned plaintext while the peer was silent"
+          | .ok .eof => return .fail "the read reported an end while the peer was silent"
+    finally
+      Tls.Session.free session
+
 private def runCase (options : Options) : IO CaseResult := do
   if options.caseName == "C1" then
     caseVerified options fixtureHost
@@ -744,22 +1034,54 @@ private def runCase (options : Options) : IO CaseResult := do
     caseEnd options false
   else if options.caseName == "C8" then
     caseC8 options
+  else if options.caseName == "S6-stall" then
+    caseS6Stall options
+  else if options.caseName == "S7-write-order" then
+    caseS7WriteOrder options
+  else if options.caseName == "S9-session" then
+    caseS9Session options
   else
     return .fail s!"unknown case {options.caseName}"
 
+/-- The driver a bare invocation hands off to: the repository's `tests/suite/run.sh`, found from the current
+    directory or, when the launcher starts elsewhere, three directories above the executable. -/
+private def suiteDriver : IO (Option System.FilePath) := do
+  let relative : System.FilePath := "tests/suite/run.sh"
+  if ← relative.pathExists then
+    return some relative
+  let executable ← IO.appPath
+  let some binDir := executable.parent | return none
+  let some buildDir := binDir.parent | return none
+  let some lakeDir := buildDir.parent | return none
+  let some root := lakeDir.parent | return none
+  let candidate := root.join "tests" |>.join "suite" |>.join "run.sh"
+  if ← candidate.pathExists then
+    return some candidate
+  else
+    return none
+
 def main (args : List String) : IO UInt32 := do
-  match parseOptions args {} with
-  | .error message => do
-      IO.eprintln s!"tls-contract: {message}"
-      pure 2
-  | .ok options => do
-      let result ← try
-          runCase options
-        catch error =>
-          pure (.fail s!"the case could not run: {error}")
-      if result.ok then
-        IO.println s!"{options.caseName} ok"
-        pure 0
-      else
-        IO.println s!"{options.caseName} FAIL: {result.detail}"
-        pure 1
+  if args.isEmpty then
+    match ← suiteDriver with
+    | some script =>
+        let child ← IO.Process.spawn { cmd := "bash", args := #[script.toString] }
+        child.wait
+    | none => do
+        IO.eprintln "tls-contract: tests/suite/run.sh is missing"
+        pure 2
+  else
+    match parseOptions args {} with
+    | .error message => do
+        IO.eprintln s!"tls-contract: {message}"
+        pure 2
+    | .ok options => do
+        let result ← try
+            runCase options
+          catch error =>
+            pure (.fail s!"the case could not run: {error}")
+        if result.ok then
+          IO.println s!"{options.caseName} ok"
+          pure 0
+        else
+          IO.println s!"{options.caseName} FAIL: {result.detail}"
+          pure 1
