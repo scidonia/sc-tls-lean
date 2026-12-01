@@ -44,8 +44,19 @@ def Session.new (cfg : Config) : IO (Except Error Session)
 def Session.handshake (s : Session) : IO (Except Error HandshakeStep)
 def Session.feed (s : Session) (ciphertext : ByteArray) : IO (Except Error Unit)
 def Session.inputEof (s : Session) : IO Unit
-def Session.read (s : Session) (max : Nat) : IO (Except Error (Option ByteArray))
-def Session.write (s : Session) (plaintext : ByteArray) : IO (Except Error Unit)
+inductive ReadOutcome
+  | data (bytes : ByteArray)
+  | eof
+  | wantRead
+  | wantWrite
+
+inductive WriteOutcome
+  | written (count : Nat)
+  | wantRead
+  | wantWrite
+
+def Session.read (s : Session) (max : Nat) : IO (Except Error ReadOutcome)
+def Session.write (s : Session) (plaintext : ByteArray) (offset : Nat := 0) : IO (Except Error WriteOutcome)
 def Session.takeOutput (s : Session) : IO ByteArray
 def Session.negotiatedAlpn (s : Session) : IO (Option String)
 def Session.shutdown (s : Session) : IO (Except Error Unit)
