@@ -17,11 +17,11 @@
 set -u -o pipefail
 export LC_ALL=C
 
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || {
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || {
   printf 'suite: cannot resolve the script directory\n' >&2
   exit 2
 }
-root=$(CDPATH= cd -- "$here/../.." && pwd) || {
+root=$(CDPATH='' cd -- "$here/../.." && pwd) || {
   printf 'suite: cannot resolve the repository root\n' >&2
   exit 2
 }
@@ -34,33 +34,33 @@ filter=""
 filter_set=0
 while [ "$#" -gt 0 ]; do
   case $1 in
-    --case)
-      if [ "$#" -lt 2 ]; then
-        printf 'suite: --case needs a case name\n' >&2
-        exit 2
-      fi
-      filter=$2
-      filter_set=1
-      shift 2
-      ;;
-    --case=*)
-      filter=${1#*=}
-      filter_set=1
-      shift
-      ;;
-    *)
-      printf 'suite: unknown argument %s\n' "$1" >&2
+  --case)
+    if [ "$#" -lt 2 ]; then
+      printf 'suite: --case needs a case name\n' >&2
       exit 2
-      ;;
+    fi
+    filter=$2
+    filter_set=1
+    shift 2
+    ;;
+  --case=*)
+    filter=${1#*=}
+    filter_set=1
+    shift
+    ;;
+  *)
+    printf 'suite: unknown argument %s\n' "$1" >&2
+    exit 2
+    ;;
   esac
 done
 if [ "$filter_set" -eq 1 ]; then
   case $filter in
-    C5 | S6-stall | S7-write-order | S9-session) ;;
-    *)
-      printf 'suite: unknown case %s\n' "$filter" >&2
-      exit 2
-      ;;
+  C5 | S6-stall | S7-write-order | S9-session) ;;
+  *)
+    printf 'suite: unknown case %s\n' "$filter" >&2
+    exit 2
+    ;;
   esac
 fi
 
@@ -128,6 +128,8 @@ stop_peer() {
   wait "$pid" 2>/dev/null || true
 }
 
+# The EXIT/INT/TERM trap invokes cleanup; shellcheck cannot see that reference.
+# shellcheck disable=SC2329
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
@@ -247,15 +249,15 @@ start_peer() {
       local line=""
       IFS= read -r line <"$peer_stdout" || true
       case $line in
-        "peer: listening 127.0.0.1:"*)
-          peer_host="127.0.0.1"
-          peer_port="${line##*:}"
-          break
-          ;;
-        *)
-          harness_problem "$label: unexpected peer readiness line: $line"
-          return 1
-          ;;
+      "peer: listening 127.0.0.1:"*)
+        peer_host="127.0.0.1"
+        peer_port="${line##*:}"
+        break
+        ;;
+      *)
+        harness_problem "$label: unexpected peer readiness line: $line"
+        return 1
+        ;;
       esac
     fi
     if ! kill -0 "$peer_pid" 2>/dev/null; then
@@ -271,10 +273,10 @@ start_peer() {
   done
 
   case $peer_port in
-    '' | *[!0-9]*)
-      harness_problem "$label: the peer reported a non-numeric port: $peer_port"
-      return 1
-      ;;
+  '' | *[!0-9]*)
+    harness_problem "$label: the peer reported a non-numeric port: $peer_port"
+    return 1
+    ;;
   esac
   if [ "$peer_port" -lt 1 ] || [ "$peer_port" -gt 65535 ]; then
     harness_problem "$label: the peer reported an out-of-range port: $peer_port"
@@ -341,11 +343,11 @@ invoke_case() {
   fi
   if [ "$status" -eq 1 ]; then
     case $line in
-      "$case_name FAIL: "*)
-        printf '%s\n' "$line"
-        case_failed=$((case_failed + 1))
-        return
-        ;;
+    "$case_name FAIL: "*)
+      printf '%s\n' "$line"
+      case_failed=$((case_failed + 1))
+      return
+      ;;
     esac
   fi
   harness_problem "$case_name: exit $status but the result line was '$line'"

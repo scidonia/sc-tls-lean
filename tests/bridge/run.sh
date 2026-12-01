@@ -16,11 +16,11 @@
 set -u -o pipefail
 export LC_ALL=C
 
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || {
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || {
   printf 'harness: cannot resolve the script directory\n' >&2
   exit 2
 }
-root=$(CDPATH= cd -- "$here/../.." && pwd) || {
+root=$(CDPATH='' cd -- "$here/../.." && pwd) || {
   printf 'harness: cannot resolve the repository root\n' >&2
   exit 2
 }
@@ -31,15 +31,15 @@ peer_source="$root/fixtures/bridge/peer.c"
 use_valgrind=0
 for argument in "$@"; do
   case $argument in
-    --valgrind) use_valgrind=1 ;;
-    -h | --help)
-      sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
-      exit 0
-      ;;
-    *)
-      printf 'harness: unknown argument %s\n' "$argument" >&2
-      exit 2
-      ;;
+  --valgrind) use_valgrind=1 ;;
+  -h | --help)
+    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+    ;;
+  *)
+    printf 'harness: unknown argument %s\n' "$argument" >&2
+    exit 2
+    ;;
   esac
 done
 
@@ -113,6 +113,8 @@ stop_peer() {
   wait "$pid" 2>/dev/null || true
 }
 
+# The EXIT/INT/TERM trap invokes cleanup; shellcheck cannot see that reference.
+# shellcheck disable=SC2329
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
@@ -281,15 +283,15 @@ start_peer() {
       local line=""
       IFS= read -r line <"$peer_stdout" || true
       case $line in
-        "peer: listening 127.0.0.1:"*)
-          peer_host="127.0.0.1"
-          peer_port="${line##*:}"
-          break
-          ;;
-        *)
-          harness_problem "$label: unexpected peer readiness line: $line"
-          return 1
-          ;;
+      "peer: listening 127.0.0.1:"*)
+        peer_host="127.0.0.1"
+        peer_port="${line##*:}"
+        break
+        ;;
+      *)
+        harness_problem "$label: unexpected peer readiness line: $line"
+        return 1
+        ;;
       esac
     fi
     if ! kill -0 "$peer_pid" 2>/dev/null; then
@@ -305,10 +307,10 @@ start_peer() {
   done
 
   case $peer_port in
-    '' | *[!0-9]*)
-      harness_problem "$label: the peer reported a non-numeric port: $peer_port"
-      return 1
-      ;;
+  '' | *[!0-9]*)
+    harness_problem "$label: the peer reported a non-numeric port: $peer_port"
+    return 1
+    ;;
   esac
   if [ "$peer_port" -lt 1 ] || [ "$peer_port" -gt 65535 ]; then
     harness_problem "$label: the peer reported an out-of-range port: $peer_port"
@@ -490,10 +492,10 @@ invoke_case() {
   fi
   if [ "$use_valgrind" -eq 1 ]; then
     case "${definitely_lost%% *}" in
-      *[1-9]*) valgrind_clean=0 ;;
+    *[1-9]*) valgrind_clean=0 ;;
     esac
     case "${indirectly_lost%% *}" in
-      *[1-9]*) valgrind_clean=0 ;;
+    *[1-9]*) valgrind_clean=0 ;;
     esac
     if [ "$status" -eq 99 ]; then
       valgrind_clean=0
@@ -505,79 +507,79 @@ invoke_case() {
   fi
 
   case $status in
-    0)
-      if [ "$line" != "$expected ok" ]; then
-        harness_problem "$label: exit 0 but the result line was '$line' (expected '$expected ok')"
-        return
-      fi
-      local clean=1
-      if [ "$stderr_clean" -eq 0 ]; then
-        printf 'harness: %s: exit 0 but the case wrote to stderr\n' "$label" >&2
-        sed 's/^/harness: stderr: /' "$stderr_file" >&2
-        clean=0
-      fi
-      if [ "$valgrind_clean" -eq 0 ]; then
-        clean=0
-      fi
-      if [ "$clean" -eq 1 ]; then
-        passed=$((passed + 1))
-        if [ "$use_valgrind" -eq 1 ] && [ "$label" = C1 ] &&
-          [ "$valgrind_c1_summary_done" -eq 0 ]; then
-          valgrind_c1_summary_done=1
-          printf 'harness: %s: valgrind exit status %d\n' "$label" "$status"
-          local summary_found=0
-          if [ -f "$valgrind_log" ]; then
-            if grep -q 'HEAP SUMMARY:' "$valgrind_log"; then
-              print_valgrind_section "$valgrind_log" 'HEAP SUMMARY:' '^(LEAK|ERROR) SUMMARY:'
-              summary_found=1
-            fi
-            if grep -q 'LEAK SUMMARY:' "$valgrind_log"; then
-              print_valgrind_section "$valgrind_log" 'LEAK SUMMARY:' '^ERROR SUMMARY:'
-              summary_found=1
-            fi
-            if grep -q 'ERROR SUMMARY:' "$valgrind_log"; then
-              print_valgrind_section "$valgrind_log" 'ERROR SUMMARY:' ''
-              summary_found=1
-            fi
+  0)
+    if [ "$line" != "$expected ok" ]; then
+      harness_problem "$label: exit 0 but the result line was '$line' (expected '$expected ok')"
+      return
+    fi
+    local clean=1
+    if [ "$stderr_clean" -eq 0 ]; then
+      printf 'harness: %s: exit 0 but the case wrote to stderr\n' "$label" >&2
+      sed 's/^/harness: stderr: /' "$stderr_file" >&2
+      clean=0
+    fi
+    if [ "$valgrind_clean" -eq 0 ]; then
+      clean=0
+    fi
+    if [ "$clean" -eq 1 ]; then
+      passed=$((passed + 1))
+      if [ "$use_valgrind" -eq 1 ] && [ "$label" = C1 ] &&
+        [ "$valgrind_c1_summary_done" -eq 0 ]; then
+        valgrind_c1_summary_done=1
+        printf 'harness: %s: valgrind exit status %d\n' "$label" "$status"
+        local summary_found=0
+        if [ -f "$valgrind_log" ]; then
+          if grep -q 'HEAP SUMMARY:' "$valgrind_log"; then
+            print_valgrind_section "$valgrind_log" 'HEAP SUMMARY:' '^(LEAK|ERROR) SUMMARY:'
+            summary_found=1
           fi
-          if [ "$summary_found" -eq 0 ]; then
-            printf 'harness: %s: the valgrind log has no HEAP SUMMARY, LEAK SUMMARY, or ERROR SUMMARY\n' \
-              "$label"
+          if grep -q 'LEAK SUMMARY:' "$valgrind_log"; then
+            print_valgrind_section "$valgrind_log" 'LEAK SUMMARY:' '^ERROR SUMMARY:'
+            summary_found=1
           fi
-          if [ -f "$valgrind_log" ] &&
-            grep -q 'are possibly lost in loss record' "$valgrind_log"; then
-            printf 'harness: %s: valgrind possibly lost stack record(s)\n' "$label"
-            print_valgrind_possibly_lost "$valgrind_log"
+          if grep -q 'ERROR SUMMARY:' "$valgrind_log"; then
+            print_valgrind_section "$valgrind_log" 'ERROR SUMMARY:' ''
+            summary_found=1
           fi
         fi
-      else
-        failed=$((failed + 1))
+        if [ "$summary_found" -eq 0 ]; then
+          printf 'harness: %s: the valgrind log has no HEAP SUMMARY, LEAK SUMMARY, or ERROR SUMMARY\n' \
+            "$label"
+        fi
+        if [ -f "$valgrind_log" ] &&
+          grep -q 'are possibly lost in loss record' "$valgrind_log"; then
+          printf 'harness: %s: valgrind possibly lost stack record(s)\n' "$label"
+          print_valgrind_possibly_lost "$valgrind_log"
+        fi
       fi
-      ;;
-    1)
-      case $line in
-        "$expected FAIL: "*)
-          if [ "$valgrind_clean" -eq 1 ]; then
-            record_failure "$label: the case reported a failure"
-          else
-            failed=$((failed + 1))
-          fi
-          ;;
-        *)
-          harness_problem "$label: exit 1 but the result line was '$line'"
-          ;;
-      esac
-      ;;
-    99)
-      if [ "$line" = "$expected ok" ]; then
-        failed=$((failed + 1))
+    else
+      failed=$((failed + 1))
+    fi
+    ;;
+  1)
+    case $line in
+    "$expected FAIL: "*)
+      if [ "$valgrind_clean" -eq 1 ]; then
+        record_failure "$label: the case reported a failure"
       else
-        harness_problem "$label: valgrind exit 99 with result line '$line'"
+        failed=$((failed + 1))
       fi
       ;;
     *)
-      harness_problem "$label: unexpected exit status $status with result line '$line'"
+      harness_problem "$label: exit 1 but the result line was '$line'"
       ;;
+    esac
+    ;;
+  99)
+    if [ "$line" = "$expected ok" ]; then
+      failed=$((failed + 1))
+    else
+      harness_problem "$label: valgrind exit 99 with result line '$line'"
+    fi
+    ;;
+  *)
+    harness_problem "$label: unexpected exit status $status with result line '$line'"
+    ;;
   esac
 }
 

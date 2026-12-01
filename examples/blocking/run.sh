@@ -33,14 +33,14 @@ set -u -o pipefail
 export LC_ALL=C
 
 case ${BASH_SOURCE[0]} in
-  */*) script_dir=${BASH_SOURCE[0]%/*} ;;
-  *) script_dir=. ;;
+*/*) script_dir=${BASH_SOURCE[0]%/*} ;;
+*) script_dir=. ;;
 esac
-here=$(CDPATH= cd -- "$script_dir" && pwd) || {
+here=$(CDPATH='' cd -- "$script_dir" && pwd) || {
   printf 'harness: cannot resolve the script directory\n' >&2
   exit 2
 }
-root=$(CDPATH= cd -- "$here/../.." && pwd) || {
+root=$(CDPATH='' cd -- "$here/../.." && pwd) || {
   printf 'harness: cannot resolve the repository root\n' >&2
   exit 2
 }
@@ -49,15 +49,15 @@ binary="$root/.lake/build/bin/blockingPump"
 peer_source="$root/fixtures/bridge/peer.c"
 
 case ${1:-} in
-  '') ;;
-  -h | --help)
-    printf 'usage: examples/blocking/run.sh\n'
-    exit 0
-    ;;
-  *)
-    printf 'harness: unknown argument %s\n' "$1" >&2
-    exit 2
-    ;;
+'') ;;
+-h | --help)
+  printf 'usage: examples/blocking/run.sh\n'
+  exit 0
+  ;;
+*)
+  printf 'harness: unknown argument %s\n' "$1" >&2
+  exit 2
+  ;;
 esac
 
 if ! command -v "${CC:-cc}" >/dev/null 2>&1; then
@@ -73,6 +73,8 @@ done
 
 if [ ! -x "$binary" ]; then
   printf 'harness: %s is missing or not executable\n' "$binary" >&2
+  # The backticks are literal text, not commands.
+  # shellcheck disable=SC2016
   printf 'harness: build it with `nix develop -c lake build blockingPump`\n' >&2
   exit 2
 fi
@@ -117,6 +119,8 @@ stop_peer() {
   wait "$pid" 2>/dev/null || true
 }
 
+# The EXIT/INT/TERM trap invokes cleanup; shellcheck cannot see that reference.
+# shellcheck disable=SC2329
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
@@ -195,14 +199,14 @@ start_peer() {
     if [ -s "$peer_out" ]; then
       IFS= read -r line <"$peer_out" || true
       case $line in
-        "peer: listening 127.0.0.1:"*)
-          peer_port=${line##*:}
-          break
-          ;;
-        *)
-          harness_problem "$label: unexpected peer readiness line: $line"
-          return 1
-          ;;
+      "peer: listening 127.0.0.1:"*)
+        peer_port=${line##*:}
+        break
+        ;;
+      *)
+        harness_problem "$label: unexpected peer readiness line: $line"
+        return 1
+        ;;
       esac
     fi
     if ! kill -0 "$peer_pid" 2>/dev/null; then
@@ -218,10 +222,10 @@ start_peer() {
   done
 
   case $peer_port in
-    '' | *[!0-9]*)
-      harness_problem "$label: the peer reported a non-numeric port: $peer_port"
-      return 1
-      ;;
+  '' | *[!0-9]*)
+    harness_problem "$label: the peer reported a non-numeric port: $peer_port"
+    return 1
+    ;;
   esac
   if [ "$peer_port" -lt 1 ] || [ "$peer_port" -gt 65535 ]; then
     harness_problem "$label: the peer reported an out-of-range port: $peer_port"
