@@ -1,5 +1,7 @@
-import Tls.Config
-import Tls.Session
+module
+
+public import Tls.Config
+public import Tls.Session
 
 /-!
 The `Tls` root module: one OpenSSL session bridge and the runtime-free session that drives it.
@@ -11,3 +13,5 @@ reads, writes, and shuts down. The import pulls in no concurrency runtime — no
 executor, or plain blocking `IO`. The caller keeps its socket; the session performs no transport
 I/O.
 -/
+
+public section

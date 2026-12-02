@@ -1,3 +1,5 @@
+module
+
 /-!
 The configuration of one TLS session and the refusals a session can report.
 
@@ -15,6 +17,8 @@ The ALPN offer reaches the bridge as one comma-separated string, so `Config.alpn
 encoding is decided. It refuses an entry that is empty or contains a comma as `setup`, because the
 bridge would otherwise read such an entry as two protocols, or as no offer at all.
 -/
+
+public section
 
 namespace Tls
 

@@ -1,4 +1,6 @@
-import Tls.Config
+module
+
+public import Tls.Config
 
 /-!
 The runtime-free TLS session: one handle over the OpenSSL bridge in `c/openssl.c`.
@@ -36,6 +38,8 @@ waits for the peer.
   caller sends by draining `takeOutput`, and the peer's answering `close_notify` then reads as
   `eof`.
 -/
+
+public section
 
 namespace Tls
 

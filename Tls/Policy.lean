@@ -1,3 +1,5 @@
+module
+
 /-!
 The close and end-of-stream policy for a TLS stream: what a peer close, a transport end, and a
 local close start mean for the session that owns the stream.
@@ -11,6 +13,8 @@ is admitted only while the session is `open`.
 Only the lifecycle is tracked, not ciphertext or plaintext contents. There is no peer, no I/O, and
 no runtime in this module, so a session that owns its own socket can import it.
 -/
+
+public section
 
 namespace Tls.Policy
 
