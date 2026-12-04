@@ -68,6 +68,18 @@
     written(bytes)          0     the leading count of the buffer was accepted
     wantRead                1     input must arrive before the write can continue
     wantWrite               2     output must be sent before the write can continue
+
+    ShutdownOutcome         tag   meaning
+    queued                  0     this side's close_notify is queued; take it with sctls_take_output
+    wantRead                1     no close_notify was queued; the same call may be retried after input
+    wantWrite               2     no close_notify was queued; retry after draining output
+    refused                 3     no close_notify will be produced by this session
+
+A shutdown outcome reports what OpenSSL actually queued, not what the caller hoped for. A session that has not
+completed its handshake refuses a shutdown, and so does one whose protocol state is in the middle of another
+operation; in both cases the caller must report an abrupt end rather than a clean close. A transport that has
+already lost part of a record cannot be repaired by any later alert, so no outcome here can make that stream
+clean.
 */
 
 #include <lean/lean.h>
@@ -116,6 +128,13 @@ enum {
   SCTLS_WRITE_WRITTEN = 0,
   SCTLS_WRITE_WANT_READ = 1,
   SCTLS_WRITE_WANT_WRITE = 2
+};
+
+enum {
+  SCTLS_SHUTDOWN_QUEUED = 0,
+  SCTLS_SHUTDOWN_WANT_READ = 1,
+  SCTLS_SHUTDOWN_WANT_WRITE = 2,
+  SCTLS_SHUTDOWN_REFUSED = 3
 };
 
 /* One TLS session: its client context, its one session object, the name the session verifies, and the ALPN
@@ -747,7 +766,12 @@ LEAN_EXPORT lean_object *sctls_read(size_t handle, size_t size) {
 
 The count of accepted bytes is reported; a count shorter than the offered bytes means the caller advances by it
 and retries. `wantRead`/`wantWrite` mean the session cannot accept bytes until the caller feeds ciphertext or
-sends output. */
+sends output.
+
+A write never waits for the transport: the write BIO is in memory and grows as needed, so an accepted count says
+the plaintext was encrypted, not that the peer received it. OpenSSL's contract is that a call which returned a
+want is repeated with the same arguments and the same offset; abandoning it and starting another operation is
+outside that contract, and the shutdown that follows reports whether it actually queued an alert. */
 LEAN_EXPORT lean_object *sctls_write(size_t handle, b_lean_obj_arg bytes, size_t offset) {
   sctls_session *session = (sctls_session *)handle;
   size_t length = lean_sarray_size(bytes);
@@ -775,24 +799,31 @@ LEAN_EXPORT lean_object *sctls_write(size_t handle, b_lean_obj_arg bytes, size_t
 
 /*! ## Start the shutdown
 
-A first call queues this side's close_notify and normally reports success while waiting for the peer's; the
-ciphertext is taken with `sctls_take_output`. A want-read or want-write is likewise not a failure for a
-non-blocking call. Anything else refused the shutdown and is reported rather than claiming a close_notify that
-was not produced. */
+Reports what OpenSSL actually did. `queued` means this side's close_notify is in the write BIO and is taken with
+`sctls_take_output`. A want means no close_notify was queued by this call; the same call may be retried once the
+direction moves, and the caller must not drain the alert that is not there. `refused` means the session produced
+no close_notify: the handshake has not completed, or the protocol state is in the middle of another operation, and
+the caller must report an abrupt end. A result of 0 or 1 from `SSL_shutdown` is the only proof the alert was
+queued, so a want is never folded into success. */
 LEAN_EXPORT lean_object *sctls_shutdown(size_t handle) {
   sctls_session *session = (sctls_session *)handle;
   ERR_clear_error();
   int result = SSL_shutdown(session->ssl);
-  if (result < 0) {
-    int error = SSL_get_error(session->ssl, result);
-    if (error != SSL_ERROR_WANT_READ && error != SSL_ERROR_WANT_WRITE &&
-        error != SSL_ERROR_ZERO_RETURN) {
-      ERR_clear_error();
-      return sctls_io_error(SCTLS_ERROR_RECORD);
-    }
+  if (result >= 0) {
+    ERR_clear_error();
+    return sctls_io_ok(sctls_box_enum(SCTLS_SHUTDOWN_QUEUED));
+  }
+  int error = SSL_get_error(session->ssl, result);
+  if (error == SSL_ERROR_WANT_READ) {
+    ERR_clear_error();
+    return sctls_io_ok(sctls_box_enum(SCTLS_SHUTDOWN_WANT_READ));
+  }
+  if (error == SSL_ERROR_WANT_WRITE) {
+    ERR_clear_error();
+    return sctls_io_ok(sctls_box_enum(SCTLS_SHUTDOWN_WANT_WRITE));
   }
   ERR_clear_error();
-  return sctls_io_ok(sctls_mk_except_ok(lean_box(0)));
+  return sctls_io_ok(sctls_box_enum(SCTLS_SHUTDOWN_REFUSED));
 }
 
 /*! ## Report the negotiated protocol
