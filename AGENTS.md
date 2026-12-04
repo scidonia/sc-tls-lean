@@ -20,9 +20,11 @@
   - `nix develop "path:$PWD" -c lake exe tls-contract` — S1. A bare invocation runs `tests/suite/run.sh` and
     exits with its status.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh` — S1, the full suite from the shell. It runs S6, S7,
-    S9, and C5 directly and then the unchanged bridge driver as its own group.
+    S9, S10, and C5 directly and then the unchanged bridge driver as its own group.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S9-session` — S9 only: sets up the loopback
     echo peer and runs the single public-session case. An unknown filtered case name exits 2.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S10-close` — S10-close only: sets up the
+    loopback echo peer, abandons a request prefix at rest, and checks the queued shutdown and the peer close.
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh` — C1–C8, the bridge contracts and their same-run
     positive controls.
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh --valgrind` — the bridge run under memcheck plus the
@@ -46,6 +48,10 @@
   protocol, reads `wantRead`, accepts a positive short write of the 40,000-byte payload and resumes
   at `offset + count`, reads the exact ordered echo and a clean `eof`, releases with `free`, and
   refuses a call after release.
+- `S10` — `S10-close`: a 1,000-byte request prefix is written and abandoned at rest; `shutdown`
+  reports `queued`, the peer echoes exactly that prefix, and its answering `close_notify` ends the
+  stream cleanly. `S10-refused`: a session whose handshake never started reports `refused` and
+  queues no output.
 - `FC1` — not shipped: C5 preflight and trust-anchor path classification.
 - `FC2` — not shipped: Valgrind missing, malformed, duplicate, and valid count controls.
 - `FC3` — not shipped: successful-child stderr suppression.
@@ -60,6 +66,10 @@
   whose certificate the control's trust configuration accepts, a peer whose certificate it must
   refuse, and, where ALPN is configured, a peer that negotiates the protocol. A build, an import,
   or a type check cannot stand in for that evidence.
+- `Tls.Session.shutdown` reports what OpenSSL actually queued. `queued` is the only outcome that
+  means a `close_notify` is in `takeOutput`; a want means the alert was not queued, and `refused`
+  means the session produced none, so the close is abrupt. A want is never folded into a claimed
+  close.
 - The library target's import closure contains no `LeanIn` and no `Std.Async`. The suite carrier
   `Tls/Test/Main.lean` is outside that target and imports `Std.Async.TCP` and `Std.Async.Timer`
   only to move bytes to the peer; its peer exchange is behavioral evidence for the session's

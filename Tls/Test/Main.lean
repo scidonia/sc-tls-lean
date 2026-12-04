@@ -45,6 +45,10 @@
     S9-session    the public session negotiates ALPN, reads `wantRead`, accepts a positive short write and
                   resumes it, reads the exact ordered echo, shuts down to a clean `eof`, releases with
                   `free`, and refuses a call after release
+    S10-close     the public session accepts a 1,000-byte prefix of the request, is closed at rest, reports
+                  `queued`, and the peer accepts the close_notify after echoing exactly that prefix
+    S10-refused   a session whose handshake never started reports `refused` from shutdown and queues no output,
+                  so an abrupt close is reported rather than a clean one
 
   Each peer-specific refusal is paired with an affirmative control that differs from it in exactly one input,
   inside the same driver run: `C2-trusted` for `C2` (only client trust changes), `C3-name-match` for `C3` (only
@@ -112,6 +116,15 @@ inductive WriteOutcome where
   | wantRead
   | wantWrite
 
+/-- One shutdown outcome: the close_notify is queued, a direction must move before it can be, or no alert
+    will be produced. -/
+inductive ShutdownOutcome where
+  | queued
+  | wantRead
+  | wantWrite
+  | refused
+  deriving BEq, Repr
+
 @[extern "sctls_new"]
 opaque sctlsNew (host : @& String) (caFile : @& Option String) (alpnCsv : @& String) :
   IO (Except BridgeError Session)
@@ -147,7 +160,7 @@ opaque sctlsValidateSelected (offeredWire : @& ByteArray) (selected : @& ByteArr
   Except BridgeError Unit
 
 @[extern "sctls_shutdown"]
-opaque sctlsShutdown (handle : Session) : IO (Except BridgeError Unit)
+opaque sctlsShutdown (handle : Session) : IO ShutdownOutcome
 
 @[extern "sctls_free"]
 opaque sctlsFree (handle : Session) : IO Unit
@@ -168,6 +181,12 @@ def BridgeError.describe : BridgeError → String
 def describeOption : Option String → String
   | none => "none"
   | some value => s!"some {value}"
+
+def ShutdownOutcome.describe : ShutdownOutcome → String
+  | .queued => "queued"
+  | .wantRead => "wantRead"
+  | .wantWrite => "wantWrite"
+  | .refused => "refused"
 
 /-! ## The contract cases -/
 
@@ -474,8 +493,7 @@ private def caseVerified (options : Options) (host : String) : IO CaseResult := 
                   match stop with
                   | .progress =>
                       match ← sctlsShutdown session with
-                      | .error error => return .fail s!"the shutdown was refused with {error.describe}"
-                      | .ok _ => do
+                      | .queued => do
                           drainOutput session peer pumpFuel
                           let (_, stop) ← readLoop session peer false false 0 pumpFuel
                           match stop with
@@ -483,6 +501,8 @@ private def caseVerified (options : Options) (host : String) : IO CaseResult := 
                           | .progress => return .fail "the read stopped before the peer's close_notify"
                           | .refused error => return .fail s!"the read was refused with {error.describe}"
                           | .stuck reason => return .fail reason
+                      | outcome =>
+                          return .fail s!"the shutdown reported {outcome.describe}, expected queued"
                   | .clean => return .fail "the peer ended before the exchange carried plaintext"
                   | .refused error => return .fail s!"the read was refused with {error.describe}"
                   | .stuck reason => return .fail reason
@@ -757,6 +777,13 @@ private def describeSessionError : Tls.Error → String
   | .setup => "setup"
   | .handshake => "handshake"
 
+/-- The public session's shutdown outcome, for the one-line result. -/
+private def describeSessionShutdown : Tls.ShutdownOutcome → String
+  | .queued => "queued"
+  | .wantRead => "wantRead"
+  | .wantWrite => "wantWrite"
+  | .refused => "refused"
+
 /-- Open the public session for the fixture host, the case's trust anchor, and `alpn`. -/
 private def openSession (options : Options) (alpn : Array String) :
     IO (Except String Tls.Session) := do
@@ -931,8 +958,7 @@ private def caseS7WriteOrder (options : Options) : IO CaseResult := do
               if first.toNat >= orderedPayload.size then
                 return .fail s!"the first write accepted {first.toNat} of {orderedPayload.size} bytes; no short write was observed"
               match ← Tls.Session.shutdown session with
-              | .error error => return .fail s!"the shutdown was refused with {describeSessionError error}"
-              | .ok _ => do
+              | .queued => do
                   drainSessionOutput session peer pumpFuel
                   let (received, stop) ← readSessionToEnd session peer false ByteArray.empty pumpFuel
                   match stop with
@@ -943,6 +969,8 @@ private def caseS7WriteOrder (options : Options) : IO CaseResult := do
                         return .fail s!"the peer echoed {received.size} bytes that did not match the {orderedPayload.size}-byte payload in order"
                   | .refused error => return .fail s!"the read was refused with {describeSessionError error}"
                   | .stuck reason => return .fail reason
+              | outcome =>
+                  return .fail s!"the shutdown reported {describeSessionShutdown outcome}, expected queued"
     finally
       Tls.Session.free session
 
@@ -977,8 +1005,7 @@ private def caseS9Session (options : Options) : IO CaseResult := do
                   if first.toNat >= orderedPayload.size then
                     return .fail s!"the first write accepted {first.toNat} of {orderedPayload.size} bytes; no short write was observed"
                   match ← Tls.Session.shutdown session with
-                  | .error error => return .fail s!"the shutdown was refused with {describeSessionError error}"
-                  | .ok _ => do
+                  | .queued => do
                       drainSessionOutput session peer pumpFuel
                       let (received, stop) ← readSessionToEnd session peer false ByteArray.empty pumpFuel
                       match stop with
@@ -999,11 +1026,71 @@ private def caseS9Session (options : Options) : IO CaseResult := do
                             return .fail "a call after free did not fail with the operation-naming error"
                       | .refused error => return .fail s!"the read was refused with {describeSessionError error}"
                       | .stuck reason => return .fail reason
+                  | outcome =>
+                      return .fail s!"the shutdown reported {describeSessionShutdown outcome}, expected queued"
           | .ok .wantWrite => return .fail "the read asked to write while the peer was silent"
           | .ok (.data _) => return .fail "the read returned plaintext while the peer was silent"
           | .ok .eof => return .fail "the read reported an end while the peer was silent"
     finally
       Tls.Session.free session
+
+/-- S10-close: after a caller hands over a 1,000-byte prefix of the request and stops, the session is at rest
+    between records. `shutdown` reports `queued`, the drained close_notify reaches the echo peer, the peer echoes
+    exactly that prefix, and its answering close_notify ends the stream cleanly. -/
+private def caseS10Close (options : Options) : IO CaseResult := do
+  withPeer options fun peer => do
+    let session ← match ← openSession options #[] with
+      | .ok session => pure session
+      | .error message => return .fail message
+    try
+      match ← pumpSessionHandshake session peer false pumpFuel with
+      | .refused error => return .fail s!"the handshake was refused with {describeSessionError error}"
+      | .stuck reason => return .fail reason
+      | .complete => do
+          let requestPrefix := orderedPayload.extract 0 1000
+          match ← Tls.Session.write session requestPrefix 0 with
+          | .error error => return .fail s!"the write was refused with {describeSessionError error}"
+          | .ok .wantRead => return .fail "the write wanted input; no at-rest write was observed"
+          | .ok .wantWrite => return .fail "the write wanted output; no at-rest write was observed"
+          | .ok (.written count) => do
+              if count.toNat != requestPrefix.size then
+                return .fail s!"the write accepted {count.toNat} of {requestPrefix.size} bytes"
+              drainSessionOutput session peer pumpFuel
+              match ← Tls.Session.shutdown session with
+              | .queued => do
+                  drainSessionOutput session peer pumpFuel
+                  let (received, stop) ← readSessionToEnd session peer false ByteArray.empty pumpFuel
+                  match stop with
+                  | .clean =>
+                      if received.toList == requestPrefix.toList then
+                        return .pass
+                      else
+                        return .fail s!"the peer echoed {received.size} bytes that did not match the {requestPrefix.size}-byte prefix"
+                  | .refused error => return .fail s!"the read was refused with {describeSessionError error}"
+                  | .stuck reason => return .fail reason
+              | outcome =>
+                  return .fail s!"the shutdown reported {describeSessionShutdown outcome}, expected queued"
+    finally
+      Tls.Session.free session
+
+/-- S10-refused: a session whose handshake never started reports `refused` from shutdown and queues no output,
+    so the caller reports an abrupt close instead of claiming a close_notify that was never produced. -/
+private def caseS10Refused (options : Options) : IO CaseResult := do
+  let session ← match ← openSession options #[] with
+    | .ok session => pure session
+    | .error message => return .fail message
+  try
+    match ← Tls.Session.shutdown session with
+    | .refused => do
+        let output ← Tls.Session.takeOutput session
+        if output.isEmpty then
+          return .pass
+        else
+          return .fail s!"a refused shutdown queued {output.size} bytes"
+    | outcome =>
+        return .fail s!"the shutdown reported {describeSessionShutdown outcome}, expected refused before the handshake"
+  finally
+    Tls.Session.free session
 
 private def runCase (options : Options) : IO CaseResult := do
   if options.caseName == "C1" then
@@ -1040,6 +1127,10 @@ private def runCase (options : Options) : IO CaseResult := do
     caseS7WriteOrder options
   else if options.caseName == "S9-session" then
     caseS9Session options
+  else if options.caseName == "S10-close" then
+    caseS10Close options
+  else if options.caseName == "S10-refused" then
+    caseS10Refused options
   else
     return .fail s!"unknown case {options.caseName}"
 

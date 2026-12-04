@@ -56,7 +56,7 @@ while [ "$#" -gt 0 ]; do
 done
 if [ "$filter_set" -eq 1 ]; then
   case $filter in
-  C5 | S6-stall | S7-write-order | S9-session) ;;
+  C5 | S6-stall | S7-write-order | S9-session | S10-close | S10-refused) ;;
   *)
     printf 'suite: unknown case %s\n' "$filter" >&2
     exit 2
@@ -381,6 +381,18 @@ if [ "$filter_set" -eq 0 ] || [ "$filter" = S9-session ]; then
     invoke_case S9-session --ca "$ca_cert" --peer-port "$peer_port" --client-alpn h2,http/1.1
   fi
   stop_peer
+fi
+
+# S10: a caller abandons a request prefix at rest; shutdown reports `queued`, the peer echoes the prefix and
+# accepts the close_notify. The refused control starts no handshake and queues no alert.
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S10-close ]; then
+  if start_peer S10-close "$server_cert" "$server_key" --mode echo; then
+    invoke_case S10-close --ca "$ca_cert" --peer-port "$peer_port"
+  fi
+  stop_peer
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S10-refused ]; then
+  invoke_case S10-refused --ca "$ca_cert"
 fi
 
 # The bridge driver owns C1-C8 and their same-run positive controls; it runs unchanged as its own group. Its

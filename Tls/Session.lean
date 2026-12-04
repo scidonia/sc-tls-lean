@@ -34,9 +34,16 @@ waits for the peer.
 * `Session.inputEof` tells the session that the transport ended. Call it once, after every received
   byte has been fed. Only then can `read` tell the peer's `close_notify` from a stream that stopped
   mid-way.
-* `Session.shutdown` starts this side's close: it queues the client's `close_notify`, which the
-  caller sends by draining `takeOutput`, and the peer's answering `close_notify` then reads as
-  `eof`.
+* `Session.shutdown` starts this side's close. `queued` means the client's `close_notify` is in
+  `takeOutput` and must be sent; the peer's answering `close_notify` then reads as `eof`.
+  `wantRead`/`wantWrite` mean no alert was queued yet and the same call may be retried after that
+  direction moves. `refused` means the session produced no `close_notify` — the handshake has not
+  completed, or OpenSSL was in the middle of another operation — so the peer sees an abrupt end and
+  the caller must not report a clean close.
+* A session at rest queues its `close_notify` even after a caller stopped writing between records.
+  A write that reported a want and was never retried has left OpenSSL's retry contract; `shutdown`
+  still reports what it actually queued rather than inventing an alert. A transport that has already
+  lost part of a record cannot be repaired by any later alert.
 -/
 
 public section
@@ -75,6 +82,19 @@ inductive WriteOutcome where
   | written (bytes : USize)
   | wantRead
   | wantWrite
+
+/-- What starting a close actually produced. `queued` means this side's `close_notify` is in the
+session's output and must be sent with `takeOutput`. `wantRead`/`wantWrite` mean no alert was
+queued by that call; the same call may be retried once the named direction moves. `refused` means
+the session produced no `close_notify` — for example a shutdown before the handshake completed, or
+one attempted while OpenSSL is in the middle of another operation — so the close is abrupt and not
+clean. A want is never reported as success: only a queued alert can be sent. -/
+inductive ShutdownOutcome where
+  | queued
+  | wantRead
+  | wantWrite
+  | refused
+  deriving BEq, Repr
 
 /-- The operations a session supports. A command and its response are both indexed by this value,
 so a response is always the one its command asked for. -/
@@ -115,14 +135,14 @@ inductive Response : Op → Type where
   | wrote (outcome : WriteOutcome) : Response .write
   | output (bytes : ByteArray) : Response .takeOutput
   | alpn (protocol : Option String) : Response .negotiatedAlpn
-  | shutDown : Response .shutdown
+  | shutDown (outcome : ShutdownOutcome) : Response .shutdown
   | freed : Response .free
 
 /-! ## The bridge interface
 
 Each native entry point returns the result the bridge built, whose constructor tags match `Error`,
-`HandshakeStep`, `ReadOutcome`, and `WriteOutcome` in the order `c/openssl.c` documents. The
-arguments the bridge borrows are marked `@&`, as the C declarations are borrowed. -/
+`HandshakeStep`, `ReadOutcome`, `WriteOutcome`, and `ShutdownOutcome` in the order `c/openssl.c`
+documents. The arguments the bridge borrows are marked `@&`, as the C declarations are borrowed. -/
 
 @[extern "sctls_new"]
 private opaque sctlsNew (host : @& String) (caFile : @& Option String) (alpnCsv : @& String) :
@@ -152,7 +172,7 @@ private opaque sctlsWrite (handle : Handle) (plaintext : @& ByteArray) (offset :
 private opaque sctlsAlpnSelected (handle : Handle) : IO (Option String)
 
 @[extern "sctls_shutdown"]
-private opaque sctlsShutdown (handle : Handle) : IO (Except Error Unit)
+private opaque sctlsShutdown (handle : Handle) : IO ShutdownOutcome
 
 @[extern "sctls_free"]
 private opaque sctlsFree (handle : Handle) : IO Unit
@@ -236,9 +256,8 @@ private def stepOf (cell : IO.Ref State) :
     let protocol ← sctlsAlpnSelected (← guardHandle cell "negotiatedAlpn")
     pure (.ok (.alpn protocol))
   | _, .shutdown => do
-    match ← sctlsShutdown (← guardHandle cell "shutdown") with
-    | .error error => pure (.error error)
-    | .ok _ => pure (.ok .shutDown)
+    let outcome ← sctlsShutdown (← guardHandle cell "shutdown")
+    pure (.ok (.shutDown outcome))
   | _, .free => do
     release cell
     pure (.ok .freed)
@@ -323,14 +342,15 @@ def negotiatedAlpn (s : Session) : IO (Option String) := do
   | .ok (.alpn protocol) => pure protocol
   | .error error => unexpectedRefusal "negotiatedAlpn" error
 
-/-- Start this side's close, queueing the client's `close_notify` for `takeOutput`. A first call
-normally reports success while waiting for the peer's `close_notify`, and a want-read or want-write
-is likewise reported as success; the caller drains output and continues until `read` reports `eof`.
-A refusal is reported rather than claiming a `close_notify` that was not produced. -/
-def shutdown (s : Session) : IO (Except Error Unit) := do
+/-- Start this side's close. `queued` means the `close_notify` is in `takeOutput` and must be sent;
+the caller then drains output and continues until `read` reports `eof`. `wantRead`/`wantWrite` mean
+the alert was not queued by that call and the same call may be retried after that direction moves.
+`refused` means the session produced no alert, so the close is abrupt: report that rather than a
+clean close. -/
+def shutdown (s : Session) : IO ShutdownOutcome := do
   match ← s.step .shutdown .shutdown with
-  | .error error => pure (.error error)
-  | .ok .shutDown => pure (.ok ())
+  | .ok (.shutDown outcome) => pure outcome
+  | .error error => unexpectedRefusal "shutdown" error
 
 /-- Release the native session. Idempotent: a second call does nothing. Calls after it fail with an
 `IO.Error` naming the operation, so the released pointer is never reached. -/
