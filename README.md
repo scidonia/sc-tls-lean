@@ -8,3 +8,14 @@ optional; a session either completes with a verified peer or fails with the chec
 Non-goals: **no socket**, **no runtime**, and **no pump**. The library never opens, reads, or writes
 a socket, imports no concurrency runtime, and contains no loop that pumps a session; each runtime's
 pump belongs to that runtime.
+
+## Client identity
+
+`Tls.Config` can carry `clientCertFile` and `clientKeyFile` paths for a PEM client certificate and its matching private key. Supply both or neither; setup rejects a one-sided pair.
+
+The bridge loads the pair and checks that the private key matches the certificate. Certificate, key, and match failures return `.clientCertificate`, `.clientKey`, and `.clientKeyCheck`, respectively. With neither path set, sessions retain the server-only behavior.
+
+`Tls.Session.hasIdentity` reports whether the created session carries a client identity.
+
+Against a strict TLS 1.3 peer, a valid identity completes mutual TLS and the peer observes the configured certificate subject. Without an identity, the handshake can complete before the peer's `certificate_required` alert is returned as `.clientIdentityRequired` on the first terminal `read` result after any `wantRead` or `wantWrite` results. For TLS 1.2, a missing client certificate is reported as `.handshake` because the protocol does not distinguish that failure.
+

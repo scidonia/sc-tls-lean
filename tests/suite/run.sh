@@ -56,7 +56,9 @@ while [ "$#" -gt 0 ]; do
 done
 if [ "$filter_set" -eq 1 ]; then
   case $filter in
-  C5 | S6-stall | S7-write-order | S9-session | S10-close | S10-refused) ;;
+  C5 | S6-stall | S7-write-order | S9-session | S10-close | S10-refused | \
+    S11-incomplete-pair | S11-cert-load | S11-key-load | S11-identity-status | \
+    S11-key-check | S11-mtls) ;;
   *)
     printf 'suite: unknown case %s\n' "$filter" >&2
     exit 2
@@ -98,6 +100,8 @@ peer_stdout=""
 peer_stderr=""
 peer_host=""
 peer_port=""
+extra_pids=()
+extra_port=""
 
 cases=0
 case_passed=0
@@ -109,12 +113,11 @@ harness_problem() {
   printf 'suite: %s\n' "$1" >&2
 }
 
-stop_peer() {
-  if [ -z "${peer_pid:-}" ]; then
+stop_one_peer() {
+  local pid=$1
+  if [ -z "${pid:-}" ]; then
     return 0
   fi
-  local pid=$peer_pid
-  peer_pid=""
   local waited=0
   while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 50 ]; do
     sleep 0.1
@@ -128,12 +131,32 @@ stop_peer() {
   wait "$pid" 2>/dev/null || true
 }
 
+stop_peer() {
+  if [ -z "${peer_pid:-}" ]; then
+    return 0
+  fi
+  local pid=$peer_pid
+  peer_pid=""
+  stop_one_peer "$pid"
+}
+
+# Stop every peer started for a multi-peer case. The S11-mtls case connects to three strict peers in one
+# invocation, so they must all outlive that invocation and be released together.
+stop_extra_peers() {
+  local pid
+  for pid in "${extra_pids[@]}"; do
+    stop_one_peer "$pid"
+  done
+  extra_pids=()
+}
+
 # The EXIT/INT/TERM trap invokes cleanup; shellcheck cannot see that reference.
 # shellcheck disable=SC2329
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
   stop_peer
+  stop_extra_peers
   if [ -n "${tmp:-}" ] && [ -d "$tmp" ]; then
     if ! rm -rf "$tmp"; then
       printf 'suite: could not remove the temporary directory %s; it is retained\n' "$tmp" >&2
@@ -175,6 +198,44 @@ generate_credentials() {
     sed 's/^/    /' "$dir/server.log" >&2
     return 1
   fi
+  # The client identity is issued by its own authority. The strict peer trusts exactly that authority, so a
+  # session without the pair is refused while the generated leaf authenticates.
+  if ! openssl req -x509 -newkey rsa:2048 -nodes -sha256 \
+    -keyout "$dir/client-ca.key" -out "$dir/client-ca.crt" -days 2 \
+    -subj "/CN=sc-tls suite client CA" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    >"$dir/client-ca.log" 2>&1; then
+    printf 'suite: could not generate the client certificate authority\n' >&2
+    sed 's/^/    /' "$dir/client-ca.log" >&2
+    return 1
+  fi
+  printf '%s\n' \
+    'basicConstraints=critical,CA:FALSE' \
+    'keyUsage=critical,digitalSignature,keyEncipherment' \
+    'extendedKeyUsage=clientAuth' >"$dir/client.ext"
+  if ! openssl req -newkey rsa:2048 -nodes -sha256 \
+    -keyout "$dir/client.key" -out "$dir/client.csr" \
+    -subj "/CN=sc-tls client identity" >"$dir/client.log" 2>&1 ||
+    ! openssl x509 -req -in "$dir/client.csr" -CA "$dir/client-ca.crt" -CAkey "$dir/client-ca.key" \
+      -CAcreateserial -out "$dir/client.crt" -days 2 -sha256 \
+      -extfile "$dir/client.ext" >>"$dir/client.log" 2>&1; then
+    printf 'suite: could not generate the client identity leaf\n' >&2
+    sed 's/^/    /' "$dir/client.log" >&2
+    return 1
+  fi
+  # A second valid private key is what the key-check case pairs with the certificate; it must parse, and it
+  # must not be the key the certificate was issued with.
+  if ! openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+    -out "$dir/client-other.key" >"$dir/client-other.log" 2>&1; then
+    printf 'suite: could not generate the second client private key\n' >&2
+    sed 's/^/    /' "$dir/client-other.log" >&2
+    return 1
+  fi
+  # The malformed inputs must be present and nonempty: a missing file would exercise the path probe rather
+  # than the certificate or key loader.
+  printf 'not a PEM certificate\n' >"$dir/client-bad.crt"
+  printf 'not a PEM private key\n' >"$dir/client-bad.key"
   return 0
 }
 
@@ -184,6 +245,12 @@ fi
 ca_cert="$tmp/ca.crt"
 server_cert="$tmp/server.crt"
 server_key="$tmp/server.key"
+client_ca="$tmp/client-ca.crt"
+client_cert="$tmp/client.crt"
+client_key="$tmp/client.key"
+client_other_key="$tmp/client-other.key"
+client_bad_cert="$tmp/client-bad.crt"
+client_bad_key="$tmp/client-bad.key"
 unreadable_ca="$tmp/ca-unreadable.crt"
 absent_ca="$tmp/ca-absent.crt"
 
@@ -287,6 +354,65 @@ start_peer() {
   return 0
 }
 
+# Start one more peer for a case that talks to several in one invocation. The peer's pid is retained in
+# `extra_pids` so it outlives this function, and its asserted loopback port is returned in `extra_port`.
+start_extra_peer() {
+  local label=$1
+  local cert=$2
+  local key=$3
+  shift 3
+  local stdout_file="$tmp/peer-$label.out"
+  local stderr_file="$tmp/peer-$label.err"
+  : >"$stdout_file"
+  : >"$stderr_file"
+  "$peer_binary" --port 0 --cert "$cert" --key "$key" "$@" >"$stdout_file" 2>"$stderr_file" &
+  local pid=$!
+  extra_pids+=("$pid")
+
+  local waited=0
+  local port=""
+  while :; do
+    if [ -s "$stdout_file" ]; then
+      local line=""
+      IFS= read -r line <"$stdout_file" || true
+      case $line in
+      "peer: listening 127.0.0.1:"*)
+        port="${line##*:}"
+        break
+        ;;
+      *)
+        harness_problem "$label: unexpected peer readiness line: $line"
+        return 1
+        ;;
+      esac
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      harness_problem "$label: the peer exited before reporting readiness (stderr: $stderr_file)"
+      return 1
+    fi
+    if [ "$waited" -ge 100 ]; then
+      harness_problem "$label: the peer did not report readiness within 10s"
+      return 1
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+
+  case $port in
+  '' | *[!0-9]*)
+    harness_problem "$label: the peer reported a non-numeric port: $port"
+    return 1
+    ;;
+  esac
+  if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+    harness_problem "$label: the peer reported an out-of-range port: $port"
+    return 1
+  fi
+  extra_port=$port
+  printf 'suite: %s peer pid %s bound 127.0.0.1:%s\n' "$label" "$pid" "$port"
+  return 0
+}
+
 # Run one invocation for `case_name`, requiring exactly one result line that agrees with the exit status and a
 # clean stderr. A case's own `FAIL` line is reported and counted as a case failure; any other disagreement is a
 # harness error, so an exit-0 run cannot stand in for a verdict it did not print.
@@ -353,6 +479,109 @@ invoke_case() {
   harness_problem "$case_name: exit $status but the result line was '$line'"
 }
 
+# Record one S11-key-check raw-detector control. Each control contributes one case result, so a filtered run
+# cannot be read as green because the public invocation alone passed; its missed assertions become one FAIL
+# line in the case's own vocabulary.
+record_control() {
+  local name=$1
+  shift
+  cases=$((cases + 1))
+  if [ "$#" -eq 0 ]; then
+    printf 'S11-key-check control %s ok\n' "$name"
+    case_passed=$((case_passed + 1))
+    return
+  fi
+  local reason="" item
+  for item in "$@"; do
+    if [ -z "$reason" ]; then
+      reason=$item
+    else
+      reason="$reason; $item"
+    fi
+  done
+  printf 'S11-key-check FAIL: %s\n' "$reason"
+  case_failed=$((case_failed + 1))
+}
+
+# Start a count-bytes peer for the raw detector controls and publish its port in `control_port`. An optional
+# preload is applied to the peer process's environment only, never to this suite; `marker` is the path that
+# shim records its injected call in.
+start_control_peer() {
+  local label=$1
+  local cert=$2
+  local key=$3
+  local preload=${4:-}
+  local marker=${5:-}
+  control_stdout="$tmp/peer-$label.out"
+  control_stderr="$tmp/peer-$label.err"
+  : >"$control_stdout"
+  : >"$control_stderr"
+  if [ -n "$preload" ]; then
+    timeout 45 env LD_PRELOAD="$preload" SC_PEER_EINTR_MARKER="$marker" \
+      "$peer_binary" --port 0 --cert "$cert" --key "$key" --mode count-bytes \
+      >"$control_stdout" 2>"$control_stderr" &
+  else
+    timeout 45 "$peer_binary" --port 0 --cert "$cert" --key "$key" --mode count-bytes \
+      >"$control_stdout" 2>"$control_stderr" &
+  fi
+  control_pid=$!
+  extra_pids+=("$control_pid")
+
+  local waited=0
+  control_port=""
+  while :; do
+    if [ -s "$control_stdout" ]; then
+      local line=""
+      IFS= read -r line <"$control_stdout" || true
+      case $line in
+      "peer: listening 127.0.0.1:"*)
+        control_port="${line##*:}"
+        break
+        ;;
+      *)
+        harness_problem "$label: unexpected peer readiness line: $line"
+        return 1
+        ;;
+      esac
+    fi
+    if ! kill -0 "$control_pid" 2>/dev/null; then
+      harness_problem "$label: the peer exited before reporting readiness (stderr: $control_stderr)"
+      return 1
+    fi
+    if [ "$waited" -ge 100 ]; then
+      harness_problem "$label: the peer did not report readiness within 10s"
+      return 1
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+
+  case $control_port in
+  '' | *[!0-9]*)
+    harness_problem "$label: the peer reported a non-numeric port: $control_port"
+    return 1
+    ;;
+  esac
+  if [ "$control_port" -lt 1 ] || [ "$control_port" -gt 65535 ]; then
+    harness_problem "$label: the peer reported an out-of-range port: $control_port"
+    return 1
+  fi
+  printf 'suite: %s peer pid %s bound 127.0.0.1:%s\n' "$label" "$control_pid" "$control_port"
+  return 0
+}
+
+# Run the local raw count client once. Its stdout is the bytes the peer sent on this connection, so a normal
+# count line and its absence are both observable without reaching anything outside loopback.
+run_raw_client() {
+  local port=$1
+  local payload=$2
+  local mode=$3
+  local stdout_file=$4
+  local stderr_file=$5
+  timeout 50 "$raw_client_binary" "$port" "$payload" "$mode" \
+    >"$stdout_file" 2>"$stderr_file"
+}
+
 # S8: the readable trust anchor is accepted, the absent path is refused as `setup`, and the unreadable path is
 # refused as `caFile`. The absent path is passed explicitly so the case does not derive it.
 if [ "$filter_set" -eq 0 ] || [ "$filter" = C5 ]; then
@@ -393,6 +622,372 @@ if [ "$filter_set" -eq 0 ] || [ "$filter" = S10-close ]; then
 fi
 if [ "$filter_set" -eq 0 ] || [ "$filter" = S10-refused ]; then
   invoke_case S10-refused --ca "$ca_cert"
+fi
+
+# S11: the optional client identity. The setup, loading, and status cases need no peer; the key-check case
+# uses the peer's raw byte-count mode; S11-mtls talks to three strict peers in one invocation so its valid
+# identity control and its no-identity branches share one run and one set of generated credentials.
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S11-incomplete-pair ]; then
+  invoke_case S11-incomplete-pair --ca "$ca_cert" --client-cert "$client_cert" \
+    --client-key "$client_key"
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S11-cert-load ]; then
+  invoke_case S11-cert-load --ca "$ca_cert" --client-cert "$client_cert" \
+    --client-key "$client_key" --bad-cert "$client_bad_cert"
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S11-key-load ]; then
+  invoke_case S11-key-load --ca "$ca_cert" --client-cert "$client_cert" \
+    --client-key "$client_key" --bad-key "$client_bad_key"
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S11-identity-status ]; then
+  invoke_case S11-identity-status --ca "$ca_cert" --client-cert "$client_cert" \
+    --client-key "$client_key"
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S11-key-check ]; then
+  if start_peer S11-key-check "$server_cert" "$server_key" --mode count-bytes; then
+    invoke_case S11-key-check --ca "$ca_cert" --client-cert "$client_cert" \
+      --client-key "$client_key" --other-key "$client_other_key" --peer-port "$peer_port"
+  fi
+  stop_peer
+
+  # The public invocation above proves the detector reports zero and a positive count. These local raw-client
+  # controls prove the same detector tells an orderly end from an interrupted or failed read: a genuine EOF
+  # with bytes and with none reports its exact count, a one-shot injected EINTR is retried and then counted,
+  # and a receive that hits the peer's own timeout fails with connection context and no count line for it.
+  raw_client_source="$tmp/raw-count-client.c"
+  raw_client_binary="$tmp/raw-count-client"
+  shim_source="$tmp/eintr-shim.c"
+  shim_binary="$tmp/eintr-shim.so"
+  cat >"$raw_client_source" <<'RAW_CLIENT'
+#define _POSIX_C_SOURCE 200809L
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+static int read_payload(const char *path, unsigned char **data, size_t *length) {
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) {
+    return 0;
+  }
+  size_t capacity = 4096;
+  size_t used = 0;
+  unsigned char *buffer = malloc(capacity);
+  if (buffer == NULL) {
+    close(fd);
+    return 0;
+  }
+  for (;;) {
+    if (used == capacity) {
+      capacity *= 2;
+      unsigned char *grown = realloc(buffer, capacity);
+      if (grown == NULL) {
+        free(buffer);
+        close(fd);
+        return 0;
+      }
+      buffer = grown;
+    }
+    ssize_t gotten = read(fd, buffer + used, capacity - used);
+    if (gotten < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      free(buffer);
+      close(fd);
+      return 0;
+    }
+    if (gotten == 0) {
+      break;
+    }
+    used += (size_t)gotten;
+  }
+  close(fd);
+  *data = buffer;
+  *length = used;
+  return 1;
+}
+
+int main(int argc, char **argv) {
+  if (argc != 4) {
+    fprintf(stderr, "raw-count-client: usage: <port> <payload> eof|stall\n");
+    return 2;
+  }
+  const char *port_text = argv[1];
+  const char *payload_path = argv[2];
+  const char *mode = argv[3];
+  int close_write_side;
+  if (strcmp(mode, "eof") == 0) {
+    close_write_side = 1;
+  } else if (strcmp(mode, "stall") == 0) {
+    close_write_side = 0;
+  } else {
+    fprintf(stderr, "raw-count-client: unknown mode %s\n", mode);
+    return 2;
+  }
+
+  char *end = NULL;
+  unsigned long port = strtoul(port_text, &end, 10);
+  if (end == port_text || *end != '\0' || port < 1 || port > 65535) {
+    fprintf(stderr, "raw-count-client: invalid port %s\n", port_text);
+    return 2;
+  }
+
+  unsigned char *payload = NULL;
+  size_t length = 0;
+  if (!read_payload(payload_path, &payload, &length)) {
+    fprintf(stderr, "raw-count-client: cannot read payload %s: %s\n", payload_path, strerror(errno));
+    return 2;
+  }
+
+  int connection = socket(AF_INET, SOCK_STREAM, 0);
+  if (connection < 0) {
+    fprintf(stderr, "raw-count-client: socket failed: %s\n", strerror(errno));
+    free(payload);
+    return 3;
+  }
+  struct timeval receive_timeout = {.tv_sec = 60, .tv_usec = 0};
+  setsockopt(connection, SOL_SOCKET, SO_RCVTIMEO, &receive_timeout, sizeof receive_timeout);
+
+  struct sockaddr_in address;
+  memset(&address, 0, sizeof address);
+  address.sin_family = AF_INET;
+  address.sin_port = htons((uint16_t)port);
+  if (inet_pton(AF_INET, "127.0.0.1", &address.sin_addr) != 1) {
+    fprintf(stderr, "raw-count-client: cannot encode loopback\n");
+    close(connection);
+    free(payload);
+    return 3;
+  }
+  if (connect(connection, (struct sockaddr *)&address, sizeof address) != 0) {
+    fprintf(stderr, "raw-count-client: connect failed: %s\n", strerror(errno));
+    close(connection);
+    free(payload);
+    return 3;
+  }
+
+  size_t offset = 0;
+  while (offset < length) {
+    ssize_t sent = send(connection, payload + offset, length - offset, MSG_NOSIGNAL);
+    if (sent < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      fprintf(stderr, "raw-count-client: send failed: %s\n", strerror(errno));
+      close(connection);
+      free(payload);
+      return 4;
+    }
+    offset += (size_t)sent;
+  }
+  free(payload);
+  if (close_write_side && shutdown(connection, SHUT_WR) != 0) {
+    fprintf(stderr, "raw-count-client: shutdown failed: %s\n", strerror(errno));
+    close(connection);
+    return 4;
+  }
+
+  unsigned char buffer[4096];
+  for (;;) {
+    ssize_t gotten = recv(connection, buffer, sizeof buffer, 0);
+    if (gotten > 0) {
+      if (fwrite(buffer, 1, (size_t)gotten, stdout) != (size_t)gotten) {
+        fprintf(stderr, "raw-count-client: write to stdout failed\n");
+        close(connection);
+        return 4;
+      }
+      continue;
+    }
+    if (gotten < 0 && errno == EINTR) {
+      continue;
+    }
+    if (gotten < 0 && errno == ECONNRESET) {
+      break;
+    }
+    if (gotten < 0) {
+      fprintf(stderr, "raw-count-client: recv failed: %s\n", strerror(errno));
+      close(connection);
+      return 4;
+    }
+    break;
+  }
+  if (fflush(stdout) != 0) {
+    close(connection);
+    return 4;
+  }
+  close(connection);
+  return 0;
+}
+RAW_CLIENT
+  cat >"$shim_source" <<'EINTR_SHIM'
+#define _GNU_SOURCE
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+ssize_t recv(int socket, void *buffer, size_t length, int flags) {
+  static ssize_t (*real_recv)(int, void *, size_t, int) = NULL;
+  static int injected = 0;
+  if (real_recv == NULL) {
+    real_recv = (ssize_t (*)(int, void *, size_t, int))dlsym(RTLD_NEXT, "recv");
+    if (real_recv == NULL) {
+      errno = ENOSYS;
+      return -1;
+    }
+  }
+  if (!injected) {
+    injected = 1;
+    const char *marker = getenv("SC_PEER_EINTR_MARKER");
+    if (marker != NULL) {
+      int fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+      if (fd >= 0) {
+        static const char note[] = "INJECTED_EINTR\n";
+        ssize_t written = write(fd, note, sizeof note - 1);
+        (void)written;
+        close(fd);
+      }
+    }
+    errno = EINTR;
+    return -1;
+  }
+  return real_recv(socket, buffer, length, flags);
+}
+EINTR_SHIM
+  printf 'abcdef' >"$tmp/count-six.bin"
+  printf 'eintr!!' >"$tmp/count-seven.bin"
+  : >"$tmp/count-empty.bin"
+
+  if ! "${CC:-cc}" -O2 -Wall -Wextra -o "$raw_client_binary" "$raw_client_source" \
+    >"$tmp/raw-client-build.log" 2>&1; then
+    harness_problem "S11-key-check: could not build the raw count client"
+    sed 's/^/    /' "$tmp/raw-client-build.log" >&2
+  elif ! "${CC:-cc}" -O2 -Wall -Wextra -shared -fPIC -o "$shim_binary" "$shim_source" -ldl \
+    >"$tmp/eintr-shim-build.log" 2>&1; then
+    harness_problem "S11-key-check: could not build the EINTR shim"
+    sed 's/^/    /' "$tmp/eintr-shim-build.log" >&2
+  else
+    # A genuine write-side end is orderly EOF: the six-byte connection reports exactly six and the
+    # immediately-ended control reports exactly zero, both through one peer's detector.
+    eof_reasons=()
+    if start_control_peer S11-key-check-eof "$server_cert" "$server_key"; then
+      eof_port=$control_port
+      eof_status=0
+      run_raw_client "$eof_port" "$tmp/count-six.bin" eof "$tmp/eof-six.out" "$tmp/eof-six.err" ||
+        eof_reasons+=("the six-byte client did not finish cleanly: $(tr -d '\n' <"$tmp/eof-six.err")")
+      run_raw_client "$eof_port" "$tmp/count-empty.bin" eof "$tmp/eof-zero.out" "$tmp/eof-zero.err" ||
+        eof_reasons+=("the empty client did not finish cleanly: $(tr -d '\n' <"$tmp/eof-zero.err")")
+      wait "$control_pid" || eof_status=$?
+      eof_six=$(cat "$tmp/eof-six.out")
+      eof_zero=$(cat "$tmp/eof-zero.out")
+      if [ "$eof_status" -ne 0 ]; then
+        eof_reasons+=("the genuine-EOF peer exited $eof_status, expected 0")
+      fi
+      if [ "$eof_six" != "connection=1 bytes=6" ]; then
+        eof_reasons+=("connection 1 reported '$eof_six', expected 'connection=1 bytes=6'")
+      fi
+      if [ "$eof_zero" != "connection=2 bytes=0" ]; then
+        eof_reasons+=("connection 2 reported '$eof_zero', expected 'connection=2 bytes=0'")
+      fi
+      record_control genuine-eof "${eof_reasons[@]}"
+    else
+      harness_problem "S11-key-check: the genuine-EOF control peer did not start"
+    fi
+
+    # The shim returns -1/EINTR on the peer's first recv and delegates afterwards. The marker proves the shim
+    # was loaded and fired; the exact count proves the peer retried rather than folding the interruption into
+    # an orderly end or losing the bytes that followed it.
+    eintr_reasons=()
+    eintr_marker="$tmp/eintr-marker"
+    rm -f "$eintr_marker"
+    if start_control_peer S11-key-check-eintr "$server_cert" "$server_key" "$shim_binary" "$eintr_marker"; then
+      eintr_port=$control_port
+      eintr_status=0
+      run_raw_client "$eintr_port" "$tmp/count-seven.bin" eof "$tmp/eintr-seven.out" "$tmp/eintr-seven.err" ||
+        eintr_reasons+=("the seven-byte client did not finish cleanly: $(tr -d '\n' <"$tmp/eintr-seven.err")")
+      run_raw_client "$eintr_port" "$tmp/count-empty.bin" eof "$tmp/eintr-empty.out" "$tmp/eintr-empty.err" ||
+        eintr_reasons+=("the empty client did not finish cleanly: $(tr -d '\n' <"$tmp/eintr-empty.err")")
+      wait "$control_pid" || eintr_status=$?
+      if [ ! -s "$eintr_marker" ] || ! grep -q 'INJECTED_EINTR' "$eintr_marker"; then
+        eintr_reasons+=("the EINTR shim recorded no injection marker at $eintr_marker")
+      fi
+      eintr_seven=$(cat "$tmp/eintr-seven.out")
+      eintr_empty=$(cat "$tmp/eintr-empty.out")
+      if [ "$eintr_status" -ne 0 ]; then
+        eintr_reasons+=("the EINTR peer exited $eintr_status, expected 0")
+      fi
+      if [ "$eintr_seven" != "connection=1 bytes=7" ]; then
+        eintr_reasons+=("connection 1 reported '$eintr_seven', expected 'connection=1 bytes=7' after the EINTR retry")
+      fi
+      if [ "$eintr_empty" != "connection=2 bytes=0" ]; then
+        eintr_reasons+=("connection 2 reported '$eintr_empty', expected 'connection=2 bytes=0'")
+      fi
+      record_control eintr-retry "${eintr_reasons[@]}"
+    else
+      harness_problem "S11-key-check: the EINTR control peer did not start"
+    fi
+
+    # A client that stays open past the peer's own receive timeout must not be reported as an orderly end: the
+    # peer fails with connection context, its receive-error status 4, and no count line for that connection.
+    timeout_reasons=()
+    if start_control_peer S11-key-check-timeout "$server_cert" "$server_key"; then
+      timeout_port=$control_port
+      timeout_status=0
+      run_raw_client "$timeout_port" "$tmp/count-empty.bin" stall "$tmp/timeout.out" "$tmp/timeout.err" ||
+        timeout_reasons+=("the stalled client did not finish cleanly: $(tr -d '\n' <"$tmp/timeout.err")")
+      wait "$control_pid" || timeout_status=$?
+      timeout_report=$(cat "$tmp/timeout.out")
+      case $timeout_report in
+      *"connection=1 bytes="*)
+        timeout_reasons+=("the stalled connection received a normal count line '$timeout_report'")
+        ;;
+      esac
+      if [ "$timeout_status" -ne 4 ]; then
+        timeout_reasons+=("the timeout peer exited $timeout_status, expected peer status 4 for its receive failure")
+      fi
+      if ! grep -q 'connection 1' "$control_stderr"; then
+        timeout_reasons+=("the timeout peer's stderr did not name connection 1: $(tr -d '\n' <"$control_stderr")")
+      fi
+      record_control timeout "${timeout_reasons[@]}"
+    else
+      harness_problem "S11-key-check: the timeout control peer did not start"
+    fi
+  fi
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S11-mtls ]; then
+  identity_port=""
+  no_identity_port=""
+  tls12_port=""
+  if start_extra_peer S11-mtls-identity "$server_cert" "$server_key" \
+    --mode report-subject --min-proto tls1.3 --max-proto tls1.3 \
+    --require-client-cert "$client_ca"; then
+    identity_port=$extra_port
+    if start_extra_peer S11-mtls-no-identity "$server_cert" "$server_key" \
+      --mode echo --min-proto tls1.3 --max-proto tls1.3 \
+      --require-client-cert "$client_ca"; then
+      no_identity_port=$extra_port
+      if start_extra_peer S11-mtls-tls12 "$server_cert" "$server_key" \
+        --mode echo --min-proto tls1.2 --max-proto tls1.2 \
+        --require-client-cert "$client_ca"; then
+        tls12_port=$extra_port
+        invoke_case S11-mtls --ca "$ca_cert" --client-cert "$client_cert" \
+          --client-key "$client_key" --peer-port "$identity_port" \
+          --peer-port-no-identity "$no_identity_port" --peer-port-tls12 "$tls12_port"
+      fi
+    fi
+  fi
+  stop_extra_peers
 fi
 
 # The bridge driver owns C1-C8 and their same-run positive controls; it runs unchanged as its own group. Its

@@ -145,7 +145,8 @@ Each native entry point returns the result the bridge built, whose constructor t
 documents. The arguments the bridge borrows are marked `@&`, as the C declarations are borrowed. -/
 
 @[extern "sctls_new"]
-private opaque sctlsNew (host : @& String) (caFile : @& Option String) (alpnCsv : @& String) :
+private opaque sctlsNew (host : @& String) (caFile : @& Option String)
+    (clientCertFile : @& Option String) (clientKeyFile : @& Option String) (alpnCsv : @& String) :
     IO (Except Error Handle)
 
 @[extern "sctls_handshake"]
@@ -190,12 +191,13 @@ private structure State where
   released : Bool
 
 /-- One TLS session. The constructor is private, so `Session.new` is the only way to obtain one,
-and the only field is the private command dispatcher, which closes over the native state.
-Eliminating a session exposes that dispatcher — a function over the public `Command` and
-`Response` types — but never the pointer or the mutable cell behind it. `free` is the only
-release. -/
+and the only fields are the private command dispatcher, which closes over the native state, and a
+private flag recording whether `Session.new` loaded a client identity. Eliminating a session exposes
+that dispatcher — a function over the public `Command` and `Response` types — but never the pointer,
+the mutable cell behind it, or the identity flag. `free` is the only release. -/
 structure Session where private mk ::
   private step : (op : Op) → Command op → IO (Except Error (Response op))
+  private identity : Bool
 
 namespace Session
 
@@ -268,20 +270,34 @@ reaches it; it fails loudly rather than dropping a refusal. -/
 private def unexpectedRefusal (operation : String) (error : Error) : IO α :=
   throw <| IO.userError s!"Tls.Session.{operation}: unexpected refusal {reprStr error}"
 
-/-- Open a session for `cfg`. The ALPN offer is encoded first, so an entry the bridge's
-comma-separated form cannot carry is refused as `setup` before any native state is allocated. The
-remaining refusals are the bridge's own: a `caFile` path where no file exists is `setup`, an
-existing file that cannot be loaded is `caFile`, an empty host is `setup`, and a value carrying an
-embedded NUL is `setup` because the C entry points cannot represent it without truncating it. -/
+/-- Open a session for `cfg`. The client identity is checked as a pair first: supplying exactly one
+of `clientCertFile` and `clientKeyFile` is refused as `setup` before any native state is allocated.
+The ALPN offer is then encoded, so an entry the bridge's comma-separated form cannot carry is
+likewise refused as `setup` before that call. Supplying both identity paths hands the two PEM paths
+to the bridge, which loads and checks them before the handshake. The remaining refusals are the
+bridge's own: a `caFile` path where no file exists is `setup`, an existing file that cannot be
+loaded is `caFile`, an empty host is `setup`, and a value carrying an embedded NUL is `setup`
+because the C entry points cannot represent it without truncating it. A client certificate or key
+that cannot be loaded is `clientCertificate` or `clientKey`, and a key that does not match its
+certificate is `clientKeyCheck`. -/
 def new (cfg : Config) : IO (Except Error Session) := do
-  match cfg.alpnCsv with
-  | .error error => pure (.error error)
-  | .ok alpnCsv =>
-    match ← sctlsNew cfg.host cfg.caFile alpnCsv with
+  if cfg.clientCertFile.isSome != cfg.clientKeyFile.isSome then
+    pure (.error .setup)
+  else
+    match cfg.alpnCsv with
     | .error error => pure (.error error)
-    | .ok handle =>
-      let cell ← IO.mkRef ({ handle := handle, released := false } : State)
-      pure (.ok { step := stepOf cell })
+    | .ok alpnCsv =>
+      match ← sctlsNew cfg.host cfg.caFile cfg.clientCertFile cfg.clientKeyFile alpnCsv with
+      | .error error => pure (.error error)
+      | .ok handle =>
+        let cell ← IO.mkRef ({ handle := handle, released := false } : State)
+        pure (.ok { step := stepOf cell, identity := cfg.clientCertFile.isSome })
+
+/-- Whether this session carried a client identity. It is `true` only for a session that
+`Session.new` created with the complete certificate/key pair, and `false` for one created with
+neither path. -/
+def hasIdentity (s : Session) : IO Bool :=
+  pure s.identity
 
 /-- One handshake step. The caller drives it in a loop, draining `takeOutput` after every call and
 feeding received ciphertext between calls. `complete` means the peer verified and the session is

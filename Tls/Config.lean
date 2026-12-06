@@ -4,9 +4,11 @@ module
 The configuration of one TLS session and the refusals a session can report.
 
 A `Config` names the peer identity a session verifies, an optional certificate-authority file added
-to the platform trust store, and the ALPN protocols offered for the session. Verification is not
-configurable: a session either completes with a verified peer or fails with the check that refused
-it, which is what `Error` names.
+to the platform trust store, an optional client certificate and matching private key, and the ALPN
+protocols offered for the session. Verification is not configurable: a session either completes with
+a verified peer or fails with the check that refused it, which is what `Error` names. The client
+identity is optional as a pair: supplying neither path keeps the session's server-only behaviour,
+while supplying only one is refused as `setup`.
 
 `Error` mirrors the constructor order in `c/openssl.c`, and that order is the tag order the bridge
 uses to build its results, so the two declarations must stay in step. A session propagates a bridge
@@ -32,7 +34,11 @@ namespace Tls
 * `record`: the TLS record layer failed
 * `allocation`: native state could not be allocated
 * `setup`: a configuration step before the handshake was refused
-* `handshake`: the handshake failed for a reason not classified above -/
+* `handshake`: the handshake failed for a reason not classified above
+* `clientCertificate`: the configured client certificate file could not be loaded
+* `clientKey`: the configured client private-key file could not be loaded
+* `clientKeyCheck`: the configured client private key does not match the client certificate
+* `clientIdentityRequired`: the peer required a client identity the session did not present -/
 inductive Error where
   | caFile
   | untrustedCa
@@ -43,17 +49,35 @@ inductive Error where
   | allocation
   | setup
   | handshake
+  /-- The configured client certificate file could not be loaded. -/
+  | clientCertificate
+  /-- The configured client private-key file could not be loaded. -/
+  | clientKey
+  /-- The configured client private key does not match the client certificate. -/
+  | clientKeyCheck
+  /-- The peer required a client identity the session did not present. This constructor names only
+  the TLS 1.3 `certificate_required` alert, which OpenSSL reports as reason 1116 on the first read
+  after the handshake completes. The TLS 1.2 alert has no dedicated reason: it is reported as
+  `handshake`, not as this constructor. -/
+  | clientIdentityRequired
   deriving BEq, Repr
 
 /-- One session's configuration. `host` is both the name the peer's certificate must carry and the
 SNI name the session sends; an IP literal is verified as an address and is sent without SNI.
 `caFile` is added to the platform trust store rather than replacing it, so a private authority
-extends the platform roots. `alpn` is the offered protocol list, in preference order. -/
+extends the platform roots. `clientCertFile` and `clientKeyFile` are PEM paths that must be supplied
+together: a session presenting them completes a peer's client-authentication request, a session
+supplying neither keeps the server-only behaviour, and supplying only one is refused as `setup`.
+`alpn` is the offered protocol list, in preference order. -/
 structure Config where
   /-- The peer identity the certificate is verified against. -/
   host : String
   /-- A certificate-authority file added to the platform trust store. -/
   caFile : Option String := none
+  /-- A PEM client certificate the session presents, supplied together with `clientKeyFile`. -/
+  clientCertFile : Option String := none
+  /-- The PEM private key matching `clientCertFile`, supplied together with it. -/
+  clientKeyFile : Option String := none
   /-- The ALPN protocols offered for the session, in preference order. -/
   alpn : Array String := #[]
 

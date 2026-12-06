@@ -77,6 +77,8 @@ peer_stdout=""
 peer_stderr=""
 peer_host=""
 peer_port=""
+extra_pids=()
+extra_port=""
 
 invocations=0
 passed=0
@@ -94,12 +96,11 @@ record_failure() {
   printf 'harness: %s\n' "$1" >&2
 }
 
-stop_peer() {
-  if [ -z "${peer_pid:-}" ]; then
+stop_one_peer() {
+  local pid=$1
+  if [ -z "${pid:-}" ]; then
     return 0
   fi
-  local pid=$peer_pid
-  peer_pid=""
   local waited=0
   while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 50 ]; do
     sleep 0.1
@@ -113,12 +114,30 @@ stop_peer() {
   wait "$pid" 2>/dev/null || true
 }
 
+stop_peer() {
+  if [ -z "${peer_pid:-}" ]; then
+    return 0
+  fi
+  local pid=$peer_pid
+  peer_pid=""
+  stop_one_peer "$pid"
+}
+
+stop_extra_peers() {
+  local pid
+  for pid in "${extra_pids[@]}"; do
+    stop_one_peer "$pid"
+  done
+  extra_pids=()
+}
+
 # The EXIT/INT/TERM trap invokes cleanup; shellcheck cannot see that reference.
 # shellcheck disable=SC2329
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
   stop_peer
+  stop_extra_peers
   if [ -n "${tmp:-}" ] && [ -d "$tmp" ]; then
     if ! rm -rf "$tmp"; then
       printf 'harness: could not remove the temporary directory %s; it is retained\n' "$tmp" >&2
@@ -192,6 +211,39 @@ generate_credentials() {
     return 1
   fi
 
+  # The client identity is issued by its own authority, which is the only client trust anchor the strict peer
+  # loads. The second private key is valid and deliberately does not match the client certificate.
+  if ! openssl req -x509 -newkey rsa:2048 -nodes -sha256 \
+    -keyout "$dir/client-ca.key" -out "$dir/client-ca.crt" -days 2 \
+    -subj "/CN=sc-tls bridge client CA" \
+    -addext "basicConstraints=critical,CA:TRUE" \
+    -addext "keyUsage=critical,keyCertSign,cRLSign" \
+    >"$dir/client-ca.log" 2>&1; then
+    printf 'harness: could not generate the client certificate authority\n' >&2
+    sed 's/^/    /' "$dir/client-ca.log" >&2
+    return 1
+  fi
+  printf '%s\n' \
+    'basicConstraints=critical,CA:FALSE' \
+    'keyUsage=critical,digitalSignature,keyEncipherment' \
+    'extendedKeyUsage=clientAuth' >"$dir/client.ext"
+  if ! openssl req -newkey rsa:2048 -nodes -sha256 \
+    -keyout "$dir/client.key" -out "$dir/client.csr" \
+    -subj "/CN=sc-tls client identity" >"$dir/client.log" 2>&1 ||
+    ! openssl x509 -req -in "$dir/client.csr" -CA "$dir/client-ca.crt" -CAkey "$dir/client-ca.key" \
+      -CAcreateserial -out "$dir/client.crt" -days 2 -sha256 \
+      -extfile "$dir/client.ext" >>"$dir/client.log" 2>&1; then
+    printf 'harness: could not generate the client identity leaf\n' >&2
+    sed 's/^/    /' "$dir/client.log" >&2
+    return 1
+  fi
+  if ! openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 \
+    -out "$dir/client-other.key" >"$dir/client-other.log" 2>&1; then
+    printf 'harness: could not generate the second client private key\n' >&2
+    sed 's/^/    /' "$dir/client-other.log" >&2
+    return 1
+  fi
+
   return 0
 }
 
@@ -205,6 +257,10 @@ self_cert="$tmp/self.crt"
 self_key="$tmp/self.key"
 wrong_cert="$tmp/wrong.crt"
 wrong_key="$tmp/wrong.key"
+client_ca="$tmp/client-ca.crt"
+client_cert="$tmp/client.crt"
+client_key="$tmp/client.key"
+client_other_key="$tmp/client-other.key"
 unreadable_ca="$tmp/ca-unreadable.crt"
 
 # The C5 refusal control is meaningful only when the driver has confirmed it itself, so every step below is
@@ -318,6 +374,65 @@ start_peer() {
   fi
   printf 'harness: %s peer pid %s bound %s:%s\n' \
     "$label" "$peer_pid" "$peer_host" "$peer_port"
+  return 0
+}
+
+# Start one more peer for a case that talks to several in one invocation. Its pid is retained in
+# `extra_pids` so it outlives this function, and its asserted loopback port is returned in `extra_port`.
+start_extra_peer() {
+  local label=$1
+  local cert=$2
+  local key=$3
+  shift 3
+  local stdout_file="$tmp/peer-$label.out"
+  local stderr_file="$tmp/peer-$label.err"
+  : >"$stdout_file"
+  : >"$stderr_file"
+  "$peer_binary" --port 0 --cert "$cert" --key "$key" "$@" >"$stdout_file" 2>"$stderr_file" &
+  local pid=$!
+  extra_pids+=("$pid")
+
+  local waited=0
+  local port=""
+  while :; do
+    if [ -s "$stdout_file" ]; then
+      local line=""
+      IFS= read -r line <"$stdout_file" || true
+      case $line in
+      "peer: listening 127.0.0.1:"*)
+        port="${line##*:}"
+        break
+        ;;
+      *)
+        harness_problem "$label: unexpected peer readiness line: $line"
+        return 1
+        ;;
+      esac
+    fi
+    if ! kill -0 "$pid" 2>/dev/null; then
+      harness_problem "$label: the peer exited before reporting readiness (stderr: $stderr_file)"
+      return 1
+    fi
+    if [ "$waited" -ge 100 ]; then
+      harness_problem "$label: the peer did not report readiness within 10s"
+      return 1
+    fi
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+
+  case $port in
+  '' | *[!0-9]*)
+    harness_problem "$label: the peer reported a non-numeric port: $port"
+    return 1
+    ;;
+  esac
+  if [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+    harness_problem "$label: the peer reported an out-of-range port: $port"
+    return 1
+  fi
+  extra_port=$port
+  printf 'harness: %s peer pid %s bound 127.0.0.1:%s\n' "$label" "$pid" "$port"
   return 0
 }
 
@@ -682,6 +797,156 @@ if [ "$use_valgrind" -eq 1 ]; then
     run_peer_case "$label" C1 "$server_cert" "$server_key" --mode echo
     exchange=$((exchange + 1))
   done
+
+  # The identity lifecycle. A zero loss count means absence only when this exact detector has first been shown
+  # to see the leak class, so a temporary known-leak process runs first with the same Valgrind binary and
+  # options. Both processes are separate and keep separate logs; the control source and binary live only in
+  # this run's temporary directory.
+  valgrind_arguments=(
+    --tool=memcheck --leak-check=full
+    --show-leak-kinds=definite,indirect,possible
+    --errors-for-leak-kinds=definite,indirect
+    --error-exitcode=99 --num-callers=24
+  )
+  loss_count_pattern='^([0-9]+|[0-9]{1,3}(,[0-9]{3})+) bytes in ([0-9]+|[0-9]{1,3}(,[0-9]{3})+) blocks$'
+  leak_control_source="$tmp/known-leak.c"
+  leak_control_binary="$tmp/known-leak"
+  leak_control_log="$tmp/valgrind-identity-control.log"
+  cat >"$leak_control_source" <<'LEAK_CONTROL'
+#include <stdlib.h>
+/* The pointer variable is volatile so -O2 keeps the allocation and its clearing; the block is
+   unreachable by exit, which is what makes it definitely lost rather than still reachable. */
+static char * volatile leaked;
+int main(void) {
+  leaked = malloc(64);
+  if (leaked != NULL) {
+    leaked[0] = 'x';
+  }
+  leaked = NULL;
+  return 0;
+}
+LEAK_CONTROL
+  if ! "${CC:-cc}" -O2 -o "$leak_control_binary" "$leak_control_source" \
+    >"$tmp/known-leak-build.log" 2>&1; then
+    harness_problem "identity control: could not build the known-leak process"
+    sed 's/^/    /' "$tmp/known-leak-build.log" >&2
+  else
+    leak_control_status=0
+    timeout 120 valgrind "${valgrind_arguments[@]}" --log-file="$leak_control_log" \
+      "$leak_control_binary" >"$tmp/known-leak.stdout" 2>"$tmp/known-leak.stderr" ||
+      leak_control_status=$?
+    leak_control_definitely=$(sed -n 's/.*definitely lost: *//p' "$leak_control_log" 2>/dev/null)
+    leak_control_indirectly=$(sed -n 's/.*indirectly lost: *//p' "$leak_control_log" 2>/dev/null)
+    printf 'harness: identity-control: valgrind exit status %s\n' "$leak_control_status"
+    if [ ! -f "$leak_control_log" ]; then
+      harness_problem "identity control: valgrind wrote no log at $leak_control_log"
+    else
+      if ! printf '%s\n' "$leak_control_definitely" | grep -Eq "$loss_count_pattern"; then
+        harness_problem "identity control: malformed or missing valgrind definitely-lost count"
+      fi
+      if ! printf '%s\n' "$leak_control_indirectly" | grep -Eq "$loss_count_pattern"; then
+        harness_problem "identity control: malformed or missing valgrind indirectly-lost count"
+      fi
+      printf 'harness: identity-control: definitely lost: %s; indirectly lost: %s\n' \
+        "$leak_control_definitely" "$leak_control_indirectly"
+      if grep -q 'LEAK SUMMARY:' "$leak_control_log"; then
+        print_valgrind_section "$leak_control_log" 'LEAK SUMMARY:' '^ERROR SUMMARY:'
+      fi
+      case "${leak_control_definitely%% *}" in
+      '' | 0)
+        harness_problem "identity control: the detector reported no definite loss; it cannot establish absence"
+        ;;
+      esac
+      if [ "$leak_control_status" -ne 99 ]; then
+        harness_problem "identity control: valgrind exit $leak_control_status, expected the configured 99"
+      fi
+    fi
+  fi
+
+  identity_ports_ok=1
+  identity_port=""
+  no_identity_port=""
+  tls12_port=""
+  if ! start_extra_peer identity-lifecycle-identity "$server_cert" "$server_key" \
+    --mode report-subject --min-proto tls1.3 --max-proto tls1.3 \
+    --require-client-cert "$client_ca"; then
+    identity_ports_ok=0
+  else
+    identity_port=$extra_port
+    if ! start_extra_peer identity-lifecycle-no-identity "$server_cert" "$server_key" \
+      --mode echo --min-proto tls1.3 --max-proto tls1.3 \
+      --require-client-cert "$client_ca"; then
+      identity_ports_ok=0
+    else
+      no_identity_port=$extra_port
+      if ! start_extra_peer identity-lifecycle-tls12 "$server_cert" "$server_key" \
+        --mode echo --min-proto tls1.2 --max-proto tls1.2 \
+        --require-client-cert "$client_ca"; then
+        identity_ports_ok=0
+      else
+        tls12_port=$extra_port
+      fi
+    fi
+  fi
+
+  if [ "$identity_ports_ok" -eq 1 ]; then
+    identity_log="$tmp/valgrind-identity.log"
+    identity_status=0
+    timeout 300 valgrind "${valgrind_arguments[@]}" --log-file="$identity_log" \
+      "$binary" --case S11-mtls --ca "$ca_cert" --client-cert "$client_cert" \
+      --client-key "$client_key" --peer-port "$identity_port" \
+      --peer-port-no-identity "$no_identity_port" --peer-port-tls12 "$tls12_port" \
+      >"$tmp/identity.stdout" 2>"$tmp/identity.stderr" || identity_status=$?
+    invocations=$((invocations + 1))
+    identity_line=""
+    if [ -s "$tmp/identity.stdout" ]; then
+      identity_line=$(head -n 1 "$tmp/identity.stdout")
+    fi
+    identity_definitely=$(sed -n 's/.*definitely lost: *//p' "$identity_log" 2>/dev/null)
+    identity_indirectly=$(sed -n 's/.*indirectly lost: *//p' "$identity_log" 2>/dev/null)
+    printf 'harness: identity-lifecycle: valgrind exit status %s\n' "$identity_status"
+    if [ ! -f "$identity_log" ]; then
+      harness_problem "identity lifecycle: valgrind wrote no log at $identity_log"
+    else
+      printf 'harness: identity-lifecycle: definitely lost: %s; indirectly lost: %s\n' \
+        "$identity_definitely" "$identity_indirectly"
+      if grep -q 'HEAP SUMMARY:' "$identity_log"; then
+        print_valgrind_section "$identity_log" 'HEAP SUMMARY:' '^(LEAK|ERROR) SUMMARY:'
+      fi
+      if grep -q 'LEAK SUMMARY:' "$identity_log"; then
+        print_valgrind_section "$identity_log" 'LEAK SUMMARY:' '^ERROR SUMMARY:'
+      fi
+      if grep -q 'ERROR SUMMARY:' "$identity_log"; then
+        print_valgrind_section "$identity_log" 'ERROR SUMMARY:' ''
+      fi
+      identity_clean=1
+      if [ "$identity_status" -ne 0 ]; then
+        identity_clean=0
+      fi
+      if [ "$identity_line" != "S11-mtls ok" ]; then
+        identity_clean=0
+      fi
+      if [ -s "$tmp/identity.stderr" ]; then
+        identity_clean=0
+      fi
+      if [ "$identity_definitely" != "0 bytes in 0 blocks" ]; then
+        identity_clean=0
+      fi
+      if [ "$identity_indirectly" != "0 bytes in 0 blocks" ]; then
+        identity_clean=0
+      fi
+      if [ "$identity_clean" -eq 1 ]; then
+        passed=$((passed + 1))
+      else
+        failed=$((failed + 1))
+        printf 'harness: identity-lifecycle: the identity process did not report a clean zero-loss run\n' >&2
+        if [ -s "$tmp/identity.stderr" ]; then
+          sed 's/^/harness: stderr: /' "$tmp/identity.stderr" >&2
+        fi
+      fi
+    fi
+  fi
+  stop_extra_peers
 fi
 
 printf 'harness: %d invocation(s), %d passed, %d failed, %d harness error(s)\n' \

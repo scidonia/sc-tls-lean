@@ -49,6 +49,24 @@
                   `queued`, and the peer accepts the close_notify after echoing exactly that prefix
     S10-refused   a session whose handshake never started reports `refused` from shutdown and queues no output,
                   so an abrupt close is reported rather than a clean one
+    S11-incomplete-pair
+                  a one-sided identity configuration is refused as `setup`, while the no-identity and complete-pair
+                  controls both create a session
+    S11-cert-load a present nonempty malformed client certificate is refused as `clientCertificate`, while the
+                  valid pair control creates a session
+    S11-key-load  a present nonempty malformed client private key is refused as `clientKey`, while the valid
+                  control creates a session
+    S11-identity-status
+                  `hasIdentity` reports `false` for a session created without identity and `true` for one created
+                  with the complete pair
+    S11-key-check a valid certificate paired with a different valid key is refused as `clientKeyCheck`, its
+                  loopback connection carries zero raw bytes, and a matching-pair control's connection carries
+                  a positive byte count through the same detector
+    S11-mtls      a strict TLS 1.3 peer observes the subject of the exact configured client certificate; a
+                  no-identity session completes the handshake, an unpumped read only wants while the peer's
+                  alert is unfed, and the first terminal read after the wants are serviced is
+                  `clientIdentityRequired`, while the valid-identity control does not; a TLS 1.2 strict peer
+                  refuses the no-identity handshake as `handshake`
 
   Each peer-specific refusal is paired with an affirmative control that differs from it in exactly one input,
   inside the same driver run: `C2-trusted` for `C2` (only client trust changes), `C3-name-match` for `C3` (only
@@ -76,10 +94,12 @@ The handle is an opaque native pointer carried as a `USize`. Each call is `IO` b
 state. A handle is used by one caller at a time: calls on one handle are serialized, one direction at a time.
 `caFile` names an optional certificate-authority file added to the platform trust store; a path where no file
 exists is refused as `setup`, and a file that exists but cannot be read or loaded is refused as `caFile`, both
-before the handshake. `alpn` is a comma-separated list of protocol identifiers offered for the session, used
-verbatim; the empty string offers no extension. The entry points take C strings, so the suite treats a host, CA
-path, or ALPN list carrying an embedded NUL byte as a configuration error the bridge must refuse as `setup`
-rather than silently truncate. -/
+before the handshake. `clientCertFile` and `clientKeyFile` are optional PEM paths supplied together; the bridge
+loads them and checks that the key matches the certificate before the handshake, refusing a failed load or a
+mismatch with the corresponding typed error, while supplying only one is `setup`. `alpn` is a comma-separated
+list of protocol identifiers offered for the session, used verbatim; the empty string offers no extension. The
+entry points take C strings, so the suite treats a host, CA path, identity path, or ALPN list carrying an
+embedded NUL byte as a configuration error the bridge must refuse as `setup` rather than silently truncate. -/
 
 abbrev Session := USize
 
@@ -94,6 +114,10 @@ inductive BridgeError where
   | allocation
   | setup
   | handshake
+  | clientCertificate
+  | clientKey
+  | clientKeyCheck
+  | clientIdentityRequired
   deriving BEq, Repr
 
 /-- One handshake step: the session is established, or it needs input, or it produced output to send. -/
@@ -126,7 +150,8 @@ inductive ShutdownOutcome where
   deriving BEq, Repr
 
 @[extern "sctls_new"]
-opaque sctlsNew (host : @& String) (caFile : @& Option String) (alpnCsv : @& String) :
+opaque sctlsNew (host : @& String) (caFile : @& Option String)
+  (clientCertFile : @& Option String) (clientKeyFile : @& Option String) (alpnCsv : @& String) :
   IO (Except BridgeError Session)
 
 @[extern "sctls_handshake"]
@@ -177,6 +202,10 @@ def BridgeError.describe : BridgeError → String
   | .allocation => "allocation"
   | .setup => "setup"
   | .handshake => "handshake"
+  | .clientCertificate => "clientCertificate"
+  | .clientKey => "clientKey"
+  | .clientKeyCheck => "clientKeyCheck"
+  | .clientIdentityRequired => "clientIdentityRequired"
 
 def describeOption : Option String → String
   | none => "none"
@@ -208,6 +237,18 @@ private structure Options where
   peerPort : Option String := none
   /-- The ALPN offer the driver passes for the client's session; the C6 cases configure exactly this value. -/
   clientAlpn : Option String := none
+  /-- The generated client certificate and matching private key the identity cases configure. -/
+  clientCert : Option String := none
+  clientKey : Option String := none
+  /-- A present, nonempty malformed certificate file, and one for a malformed private key. -/
+  badCert : Option String := none
+  badKey : Option String := none
+  /-- A valid private key that does not match the generated client certificate. -/
+  otherKey : Option String := none
+  /-- The strict TLS 1.3 peer a no-identity session is refused by. -/
+  peerPortNoIdentity : Option String := none
+  /-- The strict TLS 1.2 peer a no-identity session is refused by. -/
+  peerPortTls12 : Option String := none
 
 /-- The peer identity the suite asks for unless a case names another; the fixture certificate must carry this
     DNS name. -/
@@ -231,10 +272,12 @@ private def pumpFuel : Nat := 1048576
 
 /-! ## The byte transport -/
 
-/-- The two directions of the peer connection. `recv` returns `none` once the peer has ended the transport. -/
+/-- The two directions of the peer connection, plus the write-side end a byte-count detector needs so the peer
+    can answer with what it observed. `recv` returns `none` once the peer has ended the transport. -/
 private structure Peer where
   send : ByteArray → IO Unit
   recv : IO (Option ByteArray)
+  shutdown : IO Unit
 
 /-- How long one blocking step may wait for the peer before the case fails. A peer that accepts the
     connection and then goes silent must fail the case rather than hold it forever. -/
@@ -289,20 +332,25 @@ private def connectPeer (port : UInt16) : IO Peer := do
       if !bytes.isEmpty then
         sendBounded client bytes
     recv := receiveBounded client
+    shutdown := withinDeadline (Std.Async.TCP.Socket.Client.shutdown client)
   }
 
-/-- Run `body` against the peer the driver started on `--peer-port`. The connection stays open until the process
-    exits; no shutdown is sent here. -/
-private def withPeer (options : Options) (body : Peer → IO CaseResult) : IO CaseResult := do
-  let some portText := options.peerPort
-    | return .fail "this case needs --peer-port <port of the peer>"
+/-- Run `body` against the peer at `portText`. The connection stays open until the process exits or the body
+    ends it; no shutdown is sent here. -/
+private def withPeerPort (portText : Option String) (body : Peer → IO CaseResult) : IO CaseResult := do
+  let some portText := portText
+    | return .fail "this case needs a peer port"
   let some portNumber := portText.toNat?
-    | return .fail s!"--peer-port is not a number: {portText}"
+    | return .fail s!"the peer port is not a number: {portText}"
   if portNumber > 65535 then
-    return .fail s!"--peer-port is out of range: {portText}"
+    return .fail s!"the peer port is out of range: {portText}"
   let port : UInt16 := UInt16.ofNat portNumber
   let peer ← connectPeer port
   body peer
+
+/-- Run `body` against the peer the driver started on `--peer-port`. -/
+private def withPeer (options : Options) (body : Peer → IO CaseResult) : IO CaseResult :=
+  withPeerPort options.peerPort body
 
 /-- Send every ciphertext chunk the session has produced, taking output until it reports none. A completing
     handshake leaves the client's last flight here, so this must run before the caller treats the handshake as
@@ -448,6 +496,20 @@ private partial def parseOptions (args : List String) (options : Options) :
         parseOptions rest { options with peerPort := some value }
       else if flag == "--client-alpn" then
         parseOptions rest { options with clientAlpn := some value }
+      else if flag == "--client-cert" then
+        parseOptions rest { options with clientCert := some value }
+      else if flag == "--client-key" then
+        parseOptions rest { options with clientKey := some value }
+      else if flag == "--bad-cert" then
+        parseOptions rest { options with badCert := some value }
+      else if flag == "--bad-key" then
+        parseOptions rest { options with badKey := some value }
+      else if flag == "--other-key" then
+        parseOptions rest { options with otherKey := some value }
+      else if flag == "--peer-port-no-identity" then
+        parseOptions rest { options with peerPortNoIdentity := some value }
+      else if flag == "--peer-port-tls12" then
+        parseOptions rest { options with peerPortTls12 := some value }
       else
         throw s!"unknown argument {flag}"
 
@@ -476,7 +538,7 @@ private def caseVerified (options : Options) (host : String) : IO CaseResult := 
     | .ok ca => pure ca
     | .error message => return .fail message
   withPeer options fun peer => do
-    match ← sctlsNew host (some ca) "" with
+    match ← sctlsNew host (some ca) none none "" with
     | .error error => return .fail s!"setup was refused with {error.describe}"
     | .ok session =>
         try
@@ -515,7 +577,7 @@ private def caseRefusal (options : Options) (expected : BridgeError) : IO CaseRe
     | .ok ca => pure ca
     | .error message => return .fail message
   withPeer options fun peer => do
-    match ← sctlsNew fixtureHost (some ca) "" with
+    match ← sctlsNew fixtureHost (some ca) none none "" with
     | .error error => return .fail s!"setup was refused with {error.describe}"
     | .ok session =>
         try
@@ -534,7 +596,7 @@ private def caseRefusal (options : Options) (expected : BridgeError) : IO CaseRe
     other outcome. -/
 private def expectCaRefusal (path : String) (expected : BridgeError) (what : String) :
     IO (Option String) := do
-  match ← sctlsNew fixtureHost (some path) "" with
+  match ← sctlsNew fixtureHost (some path) none none "" with
   | .ok session => do
       sctlsFree session
       return some s!"setup accepted {what}"
@@ -562,7 +624,7 @@ private def caseC5 (options : Options) : IO CaseResult := do
   if ← (System.FilePath.mk absent).pathExists then
     return .fail s!"the absent CA path {absent} exists; pass --ca-absent <a path where no file exists>"
   let mut reasons : List String := []
-  match ← sctlsNew fixtureHost (some ca) "" with
+  match ← sctlsNew fixtureHost (some ca) none none "" with
   | .error error => reasons := reasons ++ [s!"setup refused the readable CA file at {ca} with {error.describe}"]
   | .ok session => sctlsFree session
   match ← expectCaRefusal absent .setup s!"the absent CA path at {absent}" with
@@ -593,7 +655,7 @@ private def caseAlpn (options : Options) (expected : Option String) : IO CaseRes
     | .ok offer => pure offer
     | .error message => return .fail message
   withPeer options fun peer => do
-    match ← sctlsNew fixtureHost (some ca) offered with
+    match ← sctlsNew fixtureHost (some ca) none none offered with
     | .error error => return .fail s!"setup was refused with {error.describe}"
     | .ok session =>
         try
@@ -615,7 +677,7 @@ private def caseEnd (options : Options) (expectClean : Bool) : IO CaseResult := 
     | .ok ca => pure ca
     | .error message => return .fail message
   withPeer options fun peer => do
-    match ← sctlsNew fixtureHost (some ca) "" with
+    match ← sctlsNew fixtureHost (some ca) none none "" with
     | .error error => return .fail s!"setup was refused with {error.describe}"
     | .ok session =>
         try
@@ -649,11 +711,11 @@ private def caseEnd (options : Options) (expectClean : Bool) : IO CaseResult := 
 private partial def leakCycles (ca : String) (cycles : Nat) : IO (Option String) := do
   if cycles = 0 then
     return none
-  match ← sctlsNew fixtureHost (some ca) "h2,http/1.1" with
+  match ← sctlsNew fixtureHost (some ca) none none "h2,http/1.1" with
   | .error error => return some s!"create with ALPN was refused with {error.describe}"
   | .ok session => do
       sctlsFree session
-      match ← sctlsNew fixtureHost (some ca) "" with
+      match ← sctlsNew fixtureHost (some ca) none none "" with
       | .error error => return some s!"create without ALPN was refused with {error.describe}"
       | .ok session => do
           sctlsFree session
@@ -663,7 +725,7 @@ private partial def leakCycles (ca : String) (cycles : Nat) : IO (Option String)
     outcome. -/
 private def expectSetupRefusal (host : String) (ca : Option String) (alpn : String)
     (what : String) : IO (Option String) := do
-  match ← sctlsNew host ca alpn with
+  match ← sctlsNew host ca none none alpn with
   | .error .setup => return none
   | .error error => return some s!"setup refused {what} with {error.describe}, expected setup"
   | .ok session => do
@@ -684,10 +746,10 @@ private def caseC8 (options : Options) : IO CaseResult := do
     | .error message => return .fail message
   -- The affirmative controls for the NUL refusals below: the ordinary host, readable CA file, and a valid
   -- ALPN list must all reach a created session.
-  match ← sctlsNew fixtureHost (some ca) "" with
+  match ← sctlsNew fixtureHost (some ca) none none "" with
   | .error error => return .fail s!"setup refused the ordinary host with {error.describe}"
   | .ok session => sctlsFree session
-  match ← sctlsNew fixtureHost (some ca) "h2,http/1.1" with
+  match ← sctlsNew fixtureHost (some ca) none none "h2,http/1.1" with
   | .error error => return .fail s!"setup refused a valid ALPN list with {error.describe}"
   | .ok session => sctlsFree session
   match ← leakCycles ca 64 with
@@ -696,7 +758,7 @@ private def caseC8 (options : Options) : IO CaseResult := do
   let unreadable_refusal ← match options.caUnreadable with
     | none => pure none
     | some unreadable =>
-        match ← sctlsNew fixtureHost (some unreadable) "" with
+        match ← sctlsNew fixtureHost (some unreadable) none none "" with
         | .ok session => do
             sctlsFree session
             pure (some "setup accepted an unreadable CA file")
@@ -776,6 +838,10 @@ private def describeSessionError : Tls.Error → String
   | .allocation => "allocation"
   | .setup => "setup"
   | .handshake => "handshake"
+  | .clientCertificate => "clientCertificate"
+  | .clientKey => "clientKey"
+  | .clientKeyCheck => "clientKeyCheck"
+  | .clientIdentityRequired => "clientIdentityRequired"
 
 /-- The public session's shutdown outcome, for the one-line result. -/
 private def describeSessionShutdown : Tls.ShutdownOutcome → String
@@ -1092,6 +1158,485 @@ private def caseS10Refused (options : Options) : IO CaseResult := do
   finally
     Tls.Session.free session
 
+/-! ## Client identity cases
+
+These cases drive `Tls.Session`, the public handle, and configure the identity pair in the `Tls.Config` each call
+submits. The strict OpenSSL peer is started by the driver on loopback; the certificate and key files are
+generated under the driver's temporary directory and passed in, never committed. -/
+
+/-- Require one of the driver's path options, naming what the case needs. -/
+private def requireValue (value : Option String) (what : String) : Except String String :=
+  match value with
+  | some path => pure path
+  | none => throw s!"this case needs {what}"
+
+private def requireClientIdentity (options : Options) : Except String (String × String) := do
+  let cert ← requireValue options.clientCert "--client-cert <path to the client certificate>"
+  let key ← requireValue options.clientKey "--client-key <path to the client private key>"
+  pure (cert, key)
+
+/-- The subject `openssl` reports for the certificate at exactly `path`, in RFC 2253 form such as
+    `CN=sc-tls client identity`. The peer reports the subject of the certificate it verified with the same
+    name-printing flags, so the two values are directly comparable. -/
+private def certificateSubject (path : String) : IO (Except String String) := do
+  let output ← IO.Process.output {
+    cmd := "openssl"
+    args := #["x509", "-in", path, "-noout", "-subject", "-nameopt", "RFC2253"] }
+  if output.exitCode != 0 then
+    return .error s!"openssl could not read the subject of {path}: {output.stderr.trimAscii.toString}"
+  let text := output.stdout.trimAscii.toString
+  match text.dropPrefix? "subject=" with
+  | some subject => return .ok subject.toString
+  | none => return .error s!"openssl printed no subject= line for {path}: {text}"
+
+/-- The single `client-subject=<subject>` line the strict peer sends after a successful identity handshake. -/
+private def peerClientSubject (bytes : ByteArray) : Except String String := do
+  let text ← match String.fromUTF8? bytes with
+    | some text => pure text
+    | none => throw "the peer's client-subject report was not valid UTF-8"
+  match text.splitOn "\n" with
+  | [line, ""] =>
+      match line.dropPrefix? "client-subject=" with
+      | some subject => pure subject.toString
+      | none => throw s!"the peer's structured field was not a client-subject line: {line}"
+  | lines => throw s!"the peer sent {lines.length} lines instead of one client-subject line"
+
+/-- The first terminal public read result, and how many non-blocking wants were serviced to reach it. A want is
+    not a result: the sequence ends only on plaintext, the peer's end, a refusal, or the fuel bound. -/
+private inductive FirstRead where
+  | data (bytes : ByteArray)
+  | eof
+  | refused (error : Tls.Error)
+  | stuck (reason : String)
+
+/-- Service the already-observed `pending` want and then each following want until the first terminal read
+    result, counting the wants serviced. A `.wantRead` moves peer bytes into the session and a `.wantWrite`
+    drains the session's output; `fuel` bounds the sequence so a read that never reaches a terminal result
+    fails the case instead of running to the driver's deadline. -/
+private partial def pumpFirstTerminalRead (session : Tls.Session) (peer : Peer) (inputEnded : Bool)
+    (pending : Option Tls.ReadOutcome) (serviced fuel : Nat) : IO (FirstRead × Nat) := do
+  if fuel = 0 then
+    return (.stuck "the read did not reach a terminal result", serviced)
+  match pending with
+  | some (.wantWrite) => do
+      drainSessionOutput session peer pumpFuel
+      pumpFirstTerminalRead session peer inputEnded none (serviced + 1) (fuel - 1)
+  | some (.wantRead) => do
+      drainSessionOutput session peer pumpFuel
+      if inputEnded then
+        return (.stuck "the read wants input after the transport ended", serviced + 1)
+      match ← peer.recv with
+      | some bytes =>
+          match ← Tls.Session.feed session bytes with
+          | .error error => return (.refused error, serviced + 1)
+          | .ok _ => pumpFirstTerminalRead session peer inputEnded none (serviced + 1) (fuel - 1)
+      | none => do
+          Tls.Session.inputEof session
+          pumpFirstTerminalRead session peer true none (serviced + 1) (fuel - 1)
+  | some (.data _) => return (.stuck "the pre-feed read returned plaintext instead of a want", serviced)
+  | some (.eof) => return (.stuck "the pre-feed read reported an end instead of a want", serviced)
+  | none =>
+      match ← Tls.Session.read session 1024 with
+      | .error error => return (.refused error, serviced)
+      | .ok (.data bytes) => return (.data bytes, serviced)
+      | .ok (.eof) => return (.eof, serviced)
+      | .ok (.wantWrite) => pumpFirstTerminalRead session peer inputEnded (some .wantWrite) serviced (fuel - 1)
+      | .ok (.wantRead) => pumpFirstTerminalRead session peer inputEnded (some .wantRead) serviced (fuel - 1)
+
+/-- The case result is one exact line, so the serviced-want count cannot ride on it. A caller that sets
+    `SC_TLS_WANT_TRACE` names a path where the count is written; without the variable the count stays in the
+    case's failure detail only. -/
+private def recordWantCount (serviced : Nat) : IO Unit := do
+  match ← IO.getEnv "SC_TLS_WANT_TRACE" with
+  | some path => IO.FS.writeFile path s!"S11-mtls serviced {serviced} want(s)\n"
+  | none => pure ()
+
+/-- Complete the no-identity TLS 1.3 read sequence: the pre-feed want and each following want are serviced by
+    moving bytes through the peer, and the first terminal result must be `clientIdentityRequired`. Returns the
+    number of wants serviced so the case can report it. -/
+private def finishNoIdentityRead (session : Tls.Session) (peer : Peer) (pending : Tls.ReadOutcome) :
+    IO (CaseResult × Nat) := do
+  let (terminal, serviced) ← pumpFirstTerminalRead session peer false (some pending) 0 pumpFuel
+  match terminal with
+  | .refused .clientIdentityRequired => return (.pass, serviced)
+  | .refused error =>
+      return (.fail s!"after servicing {serviced} want(s) the first terminal read was refused with {describeSessionError error}, expected clientIdentityRequired", serviced)
+  | .data _ =>
+      return (.fail s!"after servicing {serviced} want(s) the first terminal read returned plaintext, expected clientIdentityRequired", serviced)
+  | .eof =>
+      return (.fail s!"after servicing {serviced} want(s) the first terminal read reported an end, expected clientIdentityRequired", serviced)
+  | .stuck reason =>
+      return (.fail s!"the first terminal read was not reached: {reason} ({serviced} want(s) serviced)", serviced)
+
+/-- The first nonempty ciphertext the public handshake produces, so a byte-count control can put its
+    ClientHello on the wire without completing the handshake. -/
+private partial def firstHandshakeOutput (session : Tls.Session) (fuel : Nat) :
+    IO (Except String ByteArray) := do
+  if fuel = 0 then
+    return .error "the handshake produced no output"
+  match ← Tls.Session.handshake session with
+  | .error error => return .error s!"the handshake was refused with {describeSessionError error}"
+  | .ok .wantOutput => do
+      let output ← Tls.Session.takeOutput session
+      if output.isEmpty then firstHandshakeOutput session (fuel - 1) else return .ok output
+  | .ok .wantInput => do
+      let output ← Tls.Session.takeOutput session
+      if output.isEmpty then
+        return .error "the handshake wanted input before producing its first output"
+      else
+        return .ok output
+  | .ok .complete => do
+      let output ← Tls.Session.takeOutput session
+      if output.isEmpty then
+        return .error "the handshake completed without producing output"
+      else
+        return .ok output
+
+/-- Every byte the peer sends before it ends the transport, so its byte-count report is read as a whole. -/
+private partial def receiveReport (peer : Peer) (received : ByteArray) (fuel : Nat) : IO ByteArray := do
+  if fuel = 0 then
+    throw (IO.userError "the peer did not end its byte-count report")
+  match ← peer.recv with
+  | none => pure received
+  | some bytes => receiveReport peer (received ++ bytes) (fuel - 1)
+
+/-- The count the byte-count peer reports for the connection it numbered `connection`. -/
+private def byteReport (connection : Nat) (bytes : ByteArray) : Except String Nat := do
+  let text ← match String.fromUTF8? bytes with
+    | some text => pure text
+    | none => throw "the peer's byte-count report was not valid UTF-8"
+  match (text.trimAscii.toString).splitOn "\n" with
+  | [line] =>
+      match line.dropPrefix? s!"connection={connection} bytes=" with
+      | some count =>
+          match count.toString.toNat? with
+          | some value => pure value
+          | none => throw s!"the peer's connection-{connection} count is not a number: {line}"
+      | none =>
+          throw s!"the peer's connection-{connection} report was not its labelled field: {line}"
+  | lines => throw s!"the peer's connection-{connection} report was not exactly one line: {lines.length}"
+
+/-- S11-incomplete-pair: a certificate without its key and a key without its certificate are each refused as
+    `setup` at the public constructor, while a configuration with neither path and one with the complete pair
+    both create a session. The controls are what keep a blanket setup refusal from passing. -/
+private def caseS11IncompletePair (options : Options) : IO CaseResult := do
+  let ca ← match requireValue options.ca "--ca <path to the trusted CA file>" with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (cert, key) ← match requireClientIdentity options with
+    | .ok identity => pure identity
+    | .error message => return .fail message
+  let mut reasons : List String := []
+  match ← Tls.Session.new { host := fixtureHost, caFile := some ca, clientCertFile := some cert } with
+  | .error .setup => pure ()
+  | .error error =>
+      reasons := reasons ++
+        [s!"a certificate without a key was refused with {describeSessionError error}, expected setup"]
+  | .ok session => do
+      Tls.Session.free session
+      reasons := reasons ++ ["a certificate without a key was accepted"]
+  match ← Tls.Session.new { host := fixtureHost, caFile := some ca, clientKeyFile := some key } with
+  | .error .setup => pure ()
+  | .error error =>
+      reasons := reasons ++
+        [s!"a key without a certificate was refused with {describeSessionError error}, expected setup"]
+  | .ok session => do
+      Tls.Session.free session
+      reasons := reasons ++ ["a key without a certificate was accepted"]
+  match ← Tls.Session.new { host := fixtureHost, caFile := some ca } with
+  | .ok session => Tls.Session.free session
+  | .error error =>
+      reasons := reasons ++ [s!"the no-identity control was refused with {describeSessionError error}"]
+  match ← Tls.Session.new
+      { host := fixtureHost, caFile := some ca, clientCertFile := some cert, clientKeyFile := some key } with
+  | .ok session => Tls.Session.free session
+  | .error error =>
+      reasons := reasons ++ [s!"the complete-pair control was refused with {describeSessionError error}"]
+  if reasons.isEmpty then
+    return .pass
+  else
+    return .fail (joinReasons reasons)
+
+/-- S11-cert-load: a present, nonempty malformed certificate is refused as `clientCertificate`, while the valid
+    pair creates a session that is released. -/
+private def caseS11CertLoad (options : Options) : IO CaseResult := do
+  let ca ← match requireValue options.ca "--ca <path to the trusted CA file>" with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (cert, key) ← match requireClientIdentity options with
+    | .ok identity => pure identity
+    | .error message => return .fail message
+  let badCert ← match requireValue options.badCert "--bad-cert <path to a malformed certificate file>" with
+    | .ok path => pure path
+    | .error message => return .fail message
+  let mut reasons : List String := []
+  match ← Tls.Session.new
+      { host := fixtureHost, caFile := some ca, clientCertFile := some badCert, clientKeyFile := some key } with
+  | .error .clientCertificate => pure ()
+  | .error error =>
+      reasons := reasons ++
+        [s!"a malformed certificate was refused with {describeSessionError error}, expected clientCertificate"]
+  | .ok session => do
+      Tls.Session.free session
+      reasons := reasons ++ ["a malformed certificate was accepted"]
+  match ← Tls.Session.new
+      { host := fixtureHost, caFile := some ca, clientCertFile := some cert, clientKeyFile := some key } with
+  | .ok session => Tls.Session.free session
+  | .error error =>
+      reasons := reasons ++ [s!"the valid-identity control was refused with {describeSessionError error}"]
+  if reasons.isEmpty then
+    return .pass
+  else
+    return .fail (joinReasons reasons)
+
+/-- S11-key-load: a present, nonempty malformed private key is refused as `clientKey`, while the matching valid
+    pair creates a session that is released. -/
+private def caseS11KeyLoad (options : Options) : IO CaseResult := do
+  let ca ← match requireValue options.ca "--ca <path to the trusted CA file>" with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (cert, key) ← match requireClientIdentity options with
+    | .ok identity => pure identity
+    | .error message => return .fail message
+  let badKey ← match requireValue options.badKey "--bad-key <path to a malformed private-key file>" with
+    | .ok path => pure path
+    | .error message => return .fail message
+  let mut reasons : List String := []
+  match ← Tls.Session.new
+      { host := fixtureHost, caFile := some ca, clientCertFile := some cert, clientKeyFile := some badKey } with
+  | .error .clientKey => pure ()
+  | .error error =>
+      reasons := reasons ++
+        [s!"a malformed private key was refused with {describeSessionError error}, expected clientKey"]
+  | .ok session => do
+      Tls.Session.free session
+      reasons := reasons ++ ["a malformed private key was accepted"]
+  match ← Tls.Session.new
+      { host := fixtureHost, caFile := some ca, clientCertFile := some cert, clientKeyFile := some key } with
+  | .ok session => Tls.Session.free session
+  | .error error =>
+      reasons := reasons ++ [s!"the matching-pair control was refused with {describeSessionError error}"]
+  if reasons.isEmpty then
+    return .pass
+  else
+    return .fail (joinReasons reasons)
+
+/-- S11-identity-status: `hasIdentity` is `false` for a session created with neither identity path and `true`
+    for one created with the complete pair, with creation required before either query. -/
+private def caseS11IdentityStatus (options : Options) : IO CaseResult := do
+  let ca ← match requireValue options.ca "--ca <path to the trusted CA file>" with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (cert, key) ← match requireClientIdentity options with
+    | .ok identity => pure identity
+    | .error message => return .fail message
+  let mut reasons : List String := []
+  match ← Tls.Session.new { host := fixtureHost, caFile := some ca } with
+  | .error error =>
+      reasons := reasons ++ [s!"the no-identity session was refused with {describeSessionError error}"]
+  | .ok session => do
+      let identity ← Tls.Session.hasIdentity session
+      Tls.Session.free session
+      if identity then
+        reasons := reasons ++ ["the no-identity session reported hasIdentity = true"]
+  match ← Tls.Session.new
+      { host := fixtureHost, caFile := some ca, clientCertFile := some cert, clientKeyFile := some key } with
+  | .error error =>
+      reasons := reasons ++ [s!"the paired session was refused with {describeSessionError error}"]
+  | .ok session => do
+      let identity ← Tls.Session.hasIdentity session
+      Tls.Session.free session
+      if !identity then
+        reasons := reasons ++ ["the paired session reported hasIdentity = false"]
+  if reasons.isEmpty then
+    return .pass
+  else
+    return .fail (joinReasons reasons)
+
+/-- S11-mtls: three independent branches against the driver's strict peers. The valid-identity branch requires
+    the peer's observed subject to equal the subject of the exact certificate path configured in that branch;
+    the no-identity TLS 1.3 branch requires `handshake = complete`, then one unpumped public read that only
+    wants input or output, and then `clientIdentityRequired` as the first terminal read result once the wants
+    are serviced through the peer; the TLS 1.2 branch requires the handshake itself to be the typed `handshake`
+    refusal. Each branch contributes its own reason and the case aggregates only after all three ran. -/
+private def caseS11Mtls (options : Options) : IO CaseResult := do
+  let ca ← match requireValue options.ca "--ca <path to the trusted CA file>" with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (cert, key) ← match requireClientIdentity options with
+    | .ok identity => pure identity
+    | .error message => return .fail message
+  let mut reasons : List String := []
+  match ← certificateSubject cert with
+  | .error reason => reasons := reasons ++ [reason]
+  | .ok expected => do
+      let branch ← withPeerPort options.peerPort fun peer => do
+        match ← Tls.Session.new
+            { host := fixtureHost, caFile := some ca, clientCertFile := some cert, clientKeyFile := some key } with
+        | .error error => return .fail s!"setup was refused with {describeSessionError error}"
+        | .ok session => do
+            try
+              match ← pumpSessionHandshake session peer false pumpFuel with
+              | .refused error => return .fail s!"the handshake was refused with {describeSessionError error}"
+              | .stuck reason => return .fail reason
+              | .complete => do
+                  let (received, stop) ← readSessionToEnd session peer false ByteArray.empty pumpFuel
+                  match stop with
+                  | .clean =>
+                      match peerClientSubject received with
+                      | .error reason => return .fail reason
+                      | .ok observed =>
+                          if observed = expected then
+                            return .pass
+                          else
+                            return .fail s!"the peer observed subject '{observed}', but the configured certificate at {cert} has subject '{expected}'"
+                  | .refused .clientIdentityRequired =>
+                      return .fail "the valid identity session was refused as clientIdentityRequired"
+                  | .refused error => return .fail s!"the read was refused with {describeSessionError error}"
+                  | .stuck reason => return .fail reason
+            finally
+              Tls.Session.free session
+      if branch.ok then
+        pure ()
+      else
+        reasons := reasons ++ [s!"the valid-identity branch: {branch.detail}"]
+  let identityRequired ← withPeerPort options.peerPortNoIdentity fun peer => do
+    match ← Tls.Session.new { host := fixtureHost, caFile := some ca } with
+    | .error error => return .fail s!"setup was refused with {describeSessionError error}"
+    | .ok session => do
+        try
+          match ← pumpSessionHandshake session peer false pumpFuel with
+          | .refused error =>
+              return .fail s!"the no-identity handshake was refused with {describeSessionError error}, expected complete"
+          | .stuck reason => return .fail reason
+          | .complete =>
+              match ← Tls.Session.read session 1024 with
+              | .error error =>
+                  return .fail s!"the unpumped read after the completed handshake was refused with {describeSessionError error}, expected wantRead or wantWrite"
+              | .ok (.eof) =>
+                  return .fail "the unpumped read reported an end before any peer bytes were fed, expected wantRead or wantWrite"
+              | .ok (.data _) =>
+                  return .fail "the unpumped read returned plaintext before any peer bytes were fed, expected wantRead or wantWrite"
+              | .ok (.wantRead) => do
+                  let (result, serviced) ← finishNoIdentityRead session peer (.wantRead)
+                  recordWantCount serviced
+                  return result
+              | .ok (.wantWrite) => do
+                  let (result, serviced) ← finishNoIdentityRead session peer (.wantWrite)
+                  recordWantCount serviced
+                  return result
+        finally
+          Tls.Session.free session
+  if identityRequired.ok then
+    pure ()
+  else
+    reasons := reasons ++ [s!"the no-identity TLS 1.3 branch: {identityRequired.detail}"]
+  let tls12 ← withPeerPort options.peerPortTls12 fun peer => do
+    match ← Tls.Session.new { host := fixtureHost, caFile := some ca } with
+    | .error error => return .fail s!"setup was refused with {describeSessionError error}"
+    | .ok session => do
+        try
+          match ← pumpSessionHandshake session peer false pumpFuel with
+          | .refused .handshake => return .pass
+          | .refused .clientIdentityRequired =>
+              return .fail "the TLS 1.2 handshake was misreported as clientIdentityRequired"
+          | .refused error =>
+              return .fail s!"the TLS 1.2 handshake was refused with {describeSessionError error}, expected handshake"
+          | .complete => return .fail "the TLS 1.2 handshake completed without a client identity"
+          | .stuck reason => return .fail reason
+        finally
+          Tls.Session.free session
+  if tls12.ok then
+    pure ()
+  else
+    reasons := reasons ++ [s!"the no-identity TLS 1.2 branch: {tls12.detail}"]
+  if reasons.isEmpty then
+    return .pass
+  else
+    return .fail (joinReasons reasons)
+
+/-- S11-key-check: a valid certificate with a different valid key is refused as `clientKeyCheck`, and the
+    connection opened for that setup carries zero raw bytes. The matching-pair control sends its ClientHello
+    through the same byte-count detector in the same run and must report a positive count, so a detector that
+    sees nothing in every branch cannot pass this case. -/
+private def caseS11KeyCheck (options : Options) : IO CaseResult := do
+  let ca ← match requireValue options.ca "--ca <path to the trusted CA file>" with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (cert, key) ← match requireClientIdentity options with
+    | .ok identity => pure identity
+    | .error message => return .fail message
+  let otherKey ← match requireValue options.otherKey "--other-key <path to a different valid private key>" with
+    | .ok path => pure path
+    | .error message => return .fail message
+  let some portText := options.peerPort
+    | return .fail "this case needs --peer-port <port of the byte-count peer>"
+  let some portNumber := portText.toNat?
+    | return .fail s!"--peer-port is not a number: {portText}"
+  if portNumber > 65535 then
+    return .fail s!"--peer-port is out of range: {portText}"
+  let port : UInt16 := UInt16.ofNat portNumber
+  let mut reasons : List String := []
+  -- Connection 1 exists before the mismatched setup is submitted, so the detector counts every byte that
+  -- setup path can put on that connection.
+  let mismatchPeer ← connectPeer port
+  match ← Tls.Session.new
+      { host := fixtureHost, caFile := some ca, clientCertFile := some cert, clientKeyFile := some otherKey } with
+  | .error .clientKeyCheck => pure ()
+  | .error error =>
+      reasons := reasons ++
+        [s!"the mismatched certificate/key pair was refused with {describeSessionError error}, expected clientKeyCheck"]
+  | .ok session => do
+      -- A wrongly accepted setup must still be measured honestly: send exactly what it produces, then release.
+      match ← firstHandshakeOutput session 64 with
+      | .ok output => mismatchPeer.send output
+      | .error _ => pure ()
+      Tls.Session.free session
+      reasons := reasons ++ ["the mismatched certificate/key pair was accepted"]
+  mismatchPeer.shutdown
+  let mismatchReport ← receiveReport mismatchPeer ByteArray.empty pumpFuel
+  let mismatchCount ← match byteReport 1 mismatchReport with
+    | .ok count => pure count
+    | .error reason => do
+        reasons := reasons ++ [reason]
+        pure 0
+  if mismatchCount != 0 then
+    reasons := reasons ++ [s!"the mismatched setup's connection carried {mismatchCount} raw bytes, expected zero"]
+  -- Connection 2 is the same-run positive control: a matching pair sends a ClientHello through this detector.
+  let controlPeer ← connectPeer port
+  let control : Except String Unit ← match ← Tls.Session.new
+      { host := fixtureHost, caFile := some ca, clientCertFile := some cert, clientKeyFile := some key } with
+    | .error error => do
+        controlPeer.shutdown
+        pure (.error s!"the matching-pair control was refused with {describeSessionError error}")
+    | .ok session => do
+        try
+          match ← firstHandshakeOutput session 64 with
+          | .error reason => pure (.error reason)
+          | .ok output => do
+              controlPeer.send output
+              controlPeer.shutdown
+              pure (.ok ())
+        finally
+          Tls.Session.free session
+  match control with
+  | .error reason => do
+      -- The control connection is still ended so the peer can finish its two-connection run; its count is
+      -- not asserted once the control could not produce its ClientHello.
+      reasons := reasons ++ [reason]
+  | .ok () => do
+      let controlReport ← receiveReport controlPeer ByteArray.empty pumpFuel
+      match byteReport 2 controlReport with
+      | .error reason => reasons := reasons ++ [reason]
+      | .ok count =>
+          if count = 0 then
+            reasons := reasons ++
+              ["the matching-pair control's connection carried zero raw bytes; the detector observed no handshake byte"]
+  if reasons.isEmpty then
+    return .pass
+  else
+    return .fail (joinReasons reasons)
+
 private def runCase (options : Options) : IO CaseResult := do
   if options.caseName == "C1" then
     caseVerified options fixtureHost
@@ -1131,6 +1676,18 @@ private def runCase (options : Options) : IO CaseResult := do
     caseS10Close options
   else if options.caseName == "S10-refused" then
     caseS10Refused options
+  else if options.caseName == "S11-incomplete-pair" then
+    caseS11IncompletePair options
+  else if options.caseName == "S11-cert-load" then
+    caseS11CertLoad options
+  else if options.caseName == "S11-key-load" then
+    caseS11KeyLoad options
+  else if options.caseName == "S11-identity-status" then
+    caseS11IdentityStatus options
+  else if options.caseName == "S11-key-check" then
+    caseS11KeyCheck options
+  else if options.caseName == "S11-mtls" then
+    caseS11Mtls options
   else
     return .fail s!"unknown case {options.caseName}"
 

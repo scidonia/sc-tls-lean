@@ -25,6 +25,12 @@
     echo peer and runs the single public-session case. An unknown filtered case name exits 2.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S10-close` — S10-close only: sets up the
     loopback echo peer, abandons a request prefix at rest, and checks the queued shutdown and the peer close.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S11-incomplete-pair` — a one-sided client identity configuration is refused as `setup`, with absent and complete-pair controls.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S11-cert-load` — an invalid client certificate is refused as `.clientCertificate`.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S11-key-load` — an invalid client private key is refused as `.clientKey`.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S11-identity-status` — `hasIdentity` is false without the pair and true with it.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S11-key-check` — a mismatched key is refused as `.clientKeyCheck` before peer bytes; receive-timeout, genuine-EOF, and EINTR controls run with it.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S11-mtls` — a strict TLS 1.3 peer observes the configured subject; missing identity becomes `.clientIdentityRequired` on the first terminal read after WANT servicing; TLS 1.2 reports `.handshake`.
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh` — C1–C8, the bridge contracts and their same-run
     positive controls.
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh --valgrind` — the bridge run under memcheck plus the
@@ -52,6 +58,13 @@
   reports `queued`, the peer echoes exactly that prefix, and its answering `close_notify` ends the
   stream cleanly. `S10-refused`: a session whose handshake never started reports `refused` and
   queues no output.
+
+- `S11-incomplete-pair` — supplying exactly one of `clientCertFile` and `clientKeyFile` returns `setup`; absent and complete pairs are controls.
+- `S11-cert-load` — certificate loading failure returns `.clientCertificate`.
+- `S11-key-load` — private-key loading failure returns `.clientKey`.
+- `S11-identity-status` — `hasIdentity` reports false without a pair and true with a pair.
+- `S11-key-check` — a mismatched pair returns `.clientKeyCheck` before any peer handshake byte; the receive-timeout control requires peer status 4, while genuine EOF and EINTR remain distinct.
+- `S11-mtls` — a strict TLS 1.3 peer observes the configured certificate subject; without identity, `.clientIdentityRequired` is returned on the first terminal read after any WANT results. A TLS 1.2 missing-identity handshake reports `.handshake`.
 - `FC1` — not shipped: C5 preflight and trust-anchor path classification.
 - `FC2` — not shipped: Valgrind missing, malformed, duplicate, and valid count controls.
 - `FC3` — not shipped: successful-child stderr suppression.
