@@ -58,7 +58,9 @@ if [ "$filter_set" -eq 1 ]; then
   case $filter in
   C5 | S6-stall | S7-write-order | S9-session | S10-close | S10-refused | \
     S11-incomplete-pair | S11-cert-load | S11-key-load | S11-identity-status | \
-    S11-key-check | S11-mtls | S12-abandon) ;;
+    S11-key-check | S11-mtls | S12-abandon | \
+    S13-alert | S13-buffered | S13-idle | S13-abort | S13-other-alert | \
+    S13-record | S13-released | S13-abandoned) ;;
   *)
     printf 'suite: unknown case %s\n' "$filter" >&2
     exit 2
@@ -696,6 +698,56 @@ if [ "$filter_set" -eq 0 ] || [ "$filter" = S12-abandon ]; then
     record_peer_report S12-abandon truncated 0
   fi
   stop_peer
+fi
+
+# S13: a terminal TLS refusal is observed through the public `failure?` without consuming buffered plaintext.
+# The strict TLS 1.3 peer refuses the no-identity session with certificate_required; the echo peer stays idle;
+# the truncate peer ends a bare transport; and the buffered case's peer sends one complete response and ends.
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S13-alert ]; then
+  if start_peer S13-alert "$server_cert" "$server_key" --mode echo \
+    --min-proto tls1.3 --max-proto tls1.3 --require-client-cert "$client_ca"; then
+    invoke_case S13-alert --ca "$ca_cert" --peer-port "$peer_port"
+  fi
+  stop_peer
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S13-buffered ]; then
+  buffered_response="the peer's complete early response"
+  if start_peer S13-buffered "$server_cert" "$server_key" --mode truncate \
+    --plaintext "$buffered_response"; then
+    invoke_case S13-buffered --ca "$ca_cert" --peer-port "$peer_port" \
+      --buffered-response "$buffered_response"
+  fi
+  stop_peer
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S13-idle ]; then
+  if start_peer S13-idle "$server_cert" "$server_key" --mode echo; then
+    invoke_case S13-idle --ca "$ca_cert" --peer-port "$peer_port"
+  fi
+  stop_peer
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S13-abort ]; then
+  if start_peer S13-abort "$server_cert" "$server_key" --mode truncate --plaintext ""; then
+    invoke_case S13-abort --ca "$ca_cert" --peer-port "$peer_port"
+  fi
+  stop_peer
+fi
+# The peer's own SSL_read refuses a ChangeCipherSpec sent after the TLS 1.2 handshake with a fatal alert;
+# the public session observes that peer-stated alert rather than injected bytes.
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S13-other-alert ]; then
+  if start_peer S13-other-alert "$server_cert" "$server_key" --mode echo \
+    --min-proto tls1.2 --max-proto tls1.2; then
+    invoke_case S13-other-alert --ca "$ca_cert" --peer-port "$peer_port"
+  fi
+  stop_peer
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S13-record ]; then
+  invoke_case S13-record --ca "$ca_cert"
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S13-released ]; then
+  invoke_case S13-released --ca "$ca_cert"
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S13-abandoned ]; then
+  invoke_case S13-abandoned --ca "$ca_cert"
 fi
 
 # S11: the optional client identity. The setup, loading, and status cases need no peer; the key-check case

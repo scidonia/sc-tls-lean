@@ -63,10 +63,12 @@ namespace Tls
 released only by `sctlsFree`. -/
 private abbrev Handle := USize
 
-/-- One handshake step. `complete` means the peer verified and the session is established;
-`wantInput` means more ciphertext must be fed before the handshake can advance; `wantOutput`
-means `takeOutput` has ciphertext that must be sent before it can advance. Neither want is an
-error, and the session reports no synthetic one for them. -/
+/-- One handshake step. `complete` means this client's side of the handshake finished and the
+configured peer verification passed; it does not mean the peer accepted this client's identity, and a
+strict TLS 1.3 peer may still refuse a session without one with `certificate_required` after the
+client's Finished. `wantInput` means more ciphertext must be fed before the handshake can advance;
+`wantOutput` means `takeOutput` has ciphertext that must be sent before it can advance. Neither want
+is an error, and the session reports no synthetic one for them. -/
 inductive HandshakeStep where
   | complete
   | wantInput
@@ -112,6 +114,7 @@ inductive Op where
   | feed
   | inputEof
   | read
+  | failure
   | write
   | takeOutput
   | negotiatedAlpn
@@ -127,6 +130,7 @@ inductive Command : Op → Type where
   | feed (ciphertext : ByteArray) : Command .feed
   | inputEof : Command .inputEof
   | read (max : Nat) : Command .read
+  | failure : Command .failure
   | write (plaintext : ByteArray) (offset : USize) : Command .write
   | takeOutput : Command .takeOutput
   | negotiatedAlpn : Command .negotiatedAlpn
@@ -143,6 +147,7 @@ inductive Response : Op → Type where
   | fed : Response .feed
   | inputEnded : Response .inputEof
   | read (outcome : ReadOutcome) : Response .read
+  | failure (error : Option Error) : Response .failure
   | wrote (outcome : WriteOutcome) : Response .write
   | output (bytes : ByteArray) : Response .takeOutput
   | alpn (protocol : Option String) : Response .negotiatedAlpn
@@ -176,6 +181,9 @@ private opaque sctlsTakeOutput (handle : Handle) : IO ByteArray
 
 @[extern "sctls_read"]
 private opaque sctlsRead (handle : Handle) (max : USize) : IO (Except Error ReadOutcome)
+
+@[extern "sctls_failure"]
+private opaque sctlsFailure (handle : Handle) : IO (Option Error)
 
 @[extern "sctls_write"]
 private opaque sctlsWrite (handle : Handle) (plaintext : @& ByteArray) (offset : USize) :
@@ -273,6 +281,12 @@ private def stepOf (cell : IO.Ref State) :
     match ← sctlsRead handle (USize.ofNat size) with
     | .error error => pure (.error error)
     | .ok outcome => pure (.ok (.read outcome))
+  | _, .failure => do
+    let state ← guardReleased cell "failure?"
+    if state.abandoned then
+      pure (.ok (.failure none))
+    else
+      pure (.ok (.failure (← sctlsFailure state.handle)))
   | _, .write plaintext offset => do
     match ← sctlsWrite (← guardHandle cell "write") plaintext offset with
     | .error error => pure (.error error)
@@ -339,8 +353,10 @@ def hasIdentity (s : Session) : IO Bool :=
   pure s.identity
 
 /-- One handshake step. The caller drives it in a loop, draining `takeOutput` after every call and
-feeding received ciphertext between calls. `complete` means the peer verified and the session is
-established; it is not the only step that queues output, hence the drain on every step. -/
+feeding received ciphertext between calls. `complete` means this client's local handshake completed
+and the configured peer verification passed; it does not mean the peer accepted this client's
+identity, and a strict TLS 1.3 peer may still send `certificate_required` after the client's
+Finished. It is not the only step that queues output, hence the drain on every step. -/
 def handshake (s : Session) : IO (Except Error HandshakeStep) := do
   match ← s.step .handshake .handshake with
   | .error error => pure (.error error)
@@ -370,6 +386,20 @@ def read (s : Session) (max : Nat) : IO (Except Error ReadOutcome) := do
   match ← s.step .read (.read max) with
   | .error error => pure (.error error)
   | .ok (.read outcome) => pure (.ok outcome)
+
+/-- Observe a terminal TLS refusal without consuming input. The session processes the input already
+handed to `feed`, and any plaintext it finds stays readable by a later `read`. It returns `some error`
+only when the peer stated a fatal alert, carrying the `Error` the read path assigns: a TLS 1.3
+`certificate_required` alert is `.clientIdentityRequired` and any other fatal alert is `.record`. It
+records the classification so a following `read` reports the same typed refusal. It returns `none` for
+buffered plaintext, for an idle session that wants more input, and for a terminal failure the peer did
+not state as an alert — a malformed record or an unexpected end — which a later `read` still reports as
+`.record` or `.truncated`, and for an orderly peer close, which `read` still reports as `eof`. An
+abandoned session reports `none`; a released session throws an `IO.Error` naming `Tls.Session.failure?`. -/
+def failure? (s : Session) : IO (Option Error) := do
+  match ← s.step .failure .failure with
+  | .ok (.failure error) => pure error
+  | .error error => unexpectedRefusal "failure?" error
 
 /-- Encrypt `plaintext` from `offset` without blocking, and report how many leading bytes the
 session accepted. A partial `written count` is normal: the caller advances `offset` by that count
