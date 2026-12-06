@@ -66,7 +66,7 @@ inductive ShutdownOutcome
 def Session.read (s : Session) (max : Nat) : IO (Except Error ReadOutcome)
 def Session.write (s : Session) (plaintext : ByteArray) (offset : USize := 0) : IO (Except Error WriteOutcome)
 def Session.takeOutput (s : Session) : IO ByteArray
-def Session.acknowledgeOutput (s : Session) (sent : USize) : IO Unit
+def Session.abandon (s : Session) : IO Unit
 def Session.hasIdentity (s : Session) : IO Bool
 def Session.negotiatedAlpn (s : Session) : IO (Option String)
 def Session.shutdown (s : Session) : IO ShutdownOutcome
@@ -78,11 +78,10 @@ without the other is `setup`, and a load that fails names the certificate, the k
 check. With neither supplied, the session behaves exactly as it does today. `hasIdentity` reports
 whether a session carried an identity.
 
-`takeOutput` returns exactly one whole TLS record, and an empty array when none is pending. The
-caller reports how many bytes of that record the transport accepted with `acknowledgeOutput`;
-`shutdown` reports `queued` only when the last taken record was fully acknowledged as sent, and
-reports `refused` when an abandoned send left a partial record, because a peer cannot parse an
-alert that continues a partial record.
+`abandon` reports that the caller is giving up an in-flight send. From then on `shutdown` reports
+`refused` and queues no alert, so the caller records an abrupt close rather than one the peer cannot
+parse. A session whose output was all delivered is unaffected: `shutdown` still reports `queued` and
+the peer observes `close_notify`.
 
 `Error` keeps the existing constructor order and gains `clientCertificate`, `clientKey`,
 `clientKeyCheck`, and `clientIdentityRequired` after it, so the native tag order documented in
@@ -96,14 +95,16 @@ cleanly and when it is truncated.
 ## Release plan
 
 Version 0.4.0 closes the two open issues. `#10` adds an optional client identity so a session can
-present mTLS credentials. `#8` makes an abandoned in-flight write able to end in an orderly close
-when the transport is at a record boundary, and makes the session report an abrupt close instead of
-claiming one it did not produce.
+present mTLS credentials. `#8` gets an explicit abandon path: a caller that gives up a send records
+an abrupt close instead of one the peer cannot parse, and the measured OpenSSL limit that rules out
+a clean close after a skipped record is documented.
 
-The close change is a breaking API change: `takeOutput` hands out one whole TLS record at a time and
-the caller reports how many of its bytes the transport accepted. The identity change is additive.
-`README.md`, `AGENTS.md`, and the suite's scenario identifiers are updated with the interfaces they
-describe.
+The close change is additive: a caller that abandons a send calls `Session.abandon`, after which
+`shutdown` reports `refused` and queues no alert. A measurement on OpenSSL 3.5.9 shows why no
+stronger promise is possible: once a record is encrypted, dropping it advances the sender's TLS
+sequence and the peer rejects the next `close_notify` with a record-layer failure, and OpenSSL
+offers no cancel or rewind. `README.md`, `AGENTS.md`, and the suite's scenario identifiers are
+updated with the interfaces they describe.
 
 Tagging `v0.4.0` on `main` follows the merge of this work; the tag is not part of the branch.
 
@@ -164,6 +165,37 @@ carries it. That work is not an item of this roadmap.
           "basis": "shared-surface"
         }
       ]
+    },
+    {
+      "revision": 3,
+      "source": "#user",
+      "reason": "A measured OpenSSL probe shows a record boundary is insufficient: dropping an encrypted-but-unsent record advances the sender's TLS sequence, so the later close_notify is rejected with bad record mac, and no cancel API exists. R2 narrows to an explicit abandon path that reports the abrupt close and documents the limit; the record-aligned takeOutput and sent-byte accounting are dropped.",
+      "changes": [
+        {
+          "item": "R2",
+          "field": "evidence",
+          "kind": "criterion",
+          "from": [
+            "`S12-boundary`: with the peer not reading, a large write is abandoned at a record boundary, `acknowledgeOutput` reports the whole record sent, `shutdown` reports `queued`, and the peer then reads the client's `close_notify` and reports a clean end",
+            "`S12-partial`: the same write is abandoned mid-record, `shutdown` reports `refused`, and the peer reports a truncated stream, which is the affirmative control that the clean-close assertion is not vacuous",
+            "`S1`-`S11` and `C1`-`C8` unchanged; `examples/blocking` acknowledges each record it takes and still completes its exchange",
+            "the suite's strict peer asserts `received_shutdown=1` for `S12-boundary` and `received_shutdown=0` with no alert for `S12-partial`"
+          ],
+          "to": [
+            "`S12-abandon`: with encrypted output outstanding and the peer not reading, the caller calls `Session.abandon`; the following `shutdown` reports `refused` and queues no alert, and the strict peer observes a truncated stream with `received_shutdown=0`",
+            "`S10-close` unchanged: when every encrypted record was delivered, `shutdown` reports `queued` and the peer observes `close_notify`, the positive control that a clean close is still reported when it is real",
+            "`S1`-`S11` and `C1`-`C8` unchanged; `examples/blocking` builds and completes its exchange after repairing the pre-existing `shutdown` match",
+            "documentation states the measured limit: no OpenSSL cancel, and a skipped encrypted record makes a later `close_notify` unparseable"
+          ]
+        },
+        {
+          "item": "R2",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "`takeOutput` hands out one whole TLS record at a time and a caller reports how many of that record's bytes the transport accepted. A caller whose deadline abandons an in-flight send can then close cleanly when the transport sits at a record boundary: `shutdown` queues `close_notify` and the peer observes an orderly end. When the abandoned send left a partial record, the session reports an abrupt close and the peer observes truncation; no path reports a clean close for an alert the peer cannot parse.",
+          "to": "A caller that abandons an in-flight send tells the session with `Session.abandon`; from then on `shutdown` reports `refused` and queues no alert, so the caller records an abrupt close instead of claiming one. A session whose encrypted output was all delivered still reports `queued`, and the peer observes `close_notify`. The session and its documentation state the measured limit: OpenSSL cannot cancel a send, and dropping an encrypted record breaks the TLS sequence so no later alert parses."
+        }
+      ]
     }
   ],
   "collector": "dag/release-0.4.0",
@@ -185,7 +217,7 @@ carries it. That work is not an item of this roadmap.
     },
     {
       "id": "RECORD-CLOSE",
-      "name": "record-aligned output, sent-byte accounting, and the close outcome",
+      "name": "the abandon path and the close outcome",
       "owner": "R2",
       "surface": [
         "Tls/Session.lean",
@@ -227,8 +259,8 @@ carries it. That work is not an item of this roadmap.
     },
     {
       "id": "R2",
-      "title": "Abandoned write, orderly close",
-      "outcome": "`takeOutput` hands out one whole TLS record at a time and a caller reports how many of that record's bytes the transport accepted. A caller whose deadline abandons an in-flight send can then close cleanly when the transport sits at a record boundary: `shutdown` queues `close_notify` and the peer observes an orderly end. When the abandoned send left a partial record, the session reports an abrupt close and the peer observes truncation; no path reports a clean close for an alert the peer cannot parse.",
+      "title": "Abandoned write, honest close",
+      "outcome": "A caller that abandons an in-flight send tells the session with `Session.abandon`; from then on `shutdown` reports `refused` and queues no alert, so the caller records an abrupt close instead of claiming one. A session whose encrypted output was all delivered still reports `queued`, and the peer observes `close_notify`. The session and its documentation state the measured limit: OpenSSL cannot cancel a send, and dropping an encrypted record breaks the TLS sequence so no later alert parses.",
       "dependsOn": [],
       "ownedPaths": [
         "Tls/Session.lean",
@@ -246,12 +278,12 @@ carries it. That work is not an item of this roadmap.
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "`S12-boundary`: with the peer not reading, a large write is abandoned at a record boundary, `acknowledgeOutput` reports the whole record sent, `shutdown` reports `queued`, and the peer then reads the client's `close_notify` and reports a clean end",
-        "`S12-partial`: the same write is abandoned mid-record, `shutdown` reports `refused`, and the peer reports a truncated stream, which is the affirmative control that the clean-close assertion is not vacuous",
-        "`S1`-`S11` and `C1`-`C8` unchanged; `examples/blocking` acknowledges each record it takes and still completes its exchange",
-        "the suite's strict peer asserts `received_shutdown=1` for `S12-boundary` and `received_shutdown=0` with no alert for `S12-partial`"
+        "`S12-abandon`: with encrypted output outstanding and the peer not reading, the caller calls `Session.abandon`; the following `shutdown` reports `refused` and queues no alert, and the strict peer observes a truncated stream with `received_shutdown=0`",
+        "`S10-close` unchanged: when every encrypted record was delivered, `shutdown` reports `queued` and the peer observes `close_notify`, the positive control that a clean close is still reported when it is real",
+        "`S1`-`S11` and `C1`-`C8` unchanged; `examples/blocking` builds and completes its exchange after repairing the pre-existing `shutdown` match",
+        "documentation states the measured limit: no OpenSSL cancel, and a skipped encrypted record makes a later `close_notify` unparseable"
       ],
-      "commit": "tls: close cleanly after an abandoned write"
+      "commit": "tls: report an abandoned write as an abrupt close"
     },
     {
       "id": "R3",
