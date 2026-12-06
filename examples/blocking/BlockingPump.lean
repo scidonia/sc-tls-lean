@@ -127,6 +127,10 @@ private def describeError : Tls.Error → String
   | .allocation => "allocation"
   | .setup => "setup"
   | .handshake => "handshake"
+  | .clientCertificate => "clientCertificate"
+  | .clientKey => "clientKey"
+  | .clientKeyCheck => "clientKeyCheck"
+  | .clientIdentityRequired => "clientIdentityRequired"
 
 /-- The name of a policy state, for a diagnostic. -/
 private def describeState : Tls.Policy.State → String

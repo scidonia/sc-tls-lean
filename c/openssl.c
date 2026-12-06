@@ -16,6 +16,15 @@
   completed handshake is therefore the only way `sctls_handshake` reports `complete`, and a refusal is reported
   as the typed check that refused the peer rather than as a message to be parsed.
 
+  A client identity is optional and arrives as a PEM certificate and matching PEM private key. Both paths must be
+  supplied together; supplying exactly one is refused as `setup`. The certificate is loaded into the session
+  context, the private key is loaded beside it, and OpenSSL's check that the key matches the certificate runs
+  before any handshake byte; a failure at each step is refused as `clientCertificate`, `clientKey`, or
+  `clientKeyCheck`. A session with neither path behaves as before and presents no identity. A peer that demands
+  one is observed on the read path: only the TLS 1.3 `certificate_required` alert, OpenSSL reason 1116, is
+  reported as `clientIdentityRequired`. The TLS 1.2 alert carries no dedicated reason and is reported as
+  `handshake`.
+
   ALPN is configured per session from the caller's comma-separated list, encoded here into the wire form the
   extension carries, and that exact wire offer is retained for the life of the session. A nonempty protocol the
   peer selected is accepted only when it is valid UTF-8 and equals one complete offered protocol; any other
@@ -52,6 +61,11 @@
     allocation              6     native state could not be allocated
     setup                   7     a configuration step before the handshake was refused
     handshake               8     the handshake failed for a reason not classified above
+    clientCertificate       9     the configured client certificate file could not be loaded
+    clientKey               10    the configured client private-key file could not be loaded
+    clientKeyCheck          11    the configured client private key does not match the certificate
+    clientIdentityRequired  12    the peer required a client identity the session did not present; only the
+                                   TLS 1.3 certificate_required alert (reason 1116), never the TLS 1.2 alert
 
     HandshakeStep           tag   meaning
     complete                0     the peer verified and the session is established
@@ -85,6 +99,7 @@ clean.
 #include <lean/lean.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <openssl/x509err.h>
 #include <openssl/x509v3.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -107,7 +122,11 @@ enum {
   SCTLS_ERROR_RECORD = 5,
   SCTLS_ERROR_ALLOCATION = 6,
   SCTLS_ERROR_SETUP = 7,
-  SCTLS_ERROR_HANDSHAKE = 8
+  SCTLS_ERROR_HANDSHAKE = 8,
+  SCTLS_ERROR_CLIENT_CERTIFICATE = 9,
+  SCTLS_ERROR_CLIENT_KEY = 10,
+  SCTLS_ERROR_CLIENT_KEY_CHECK = 11,
+  SCTLS_ERROR_CLIENT_IDENTITY_REQUIRED = 12
 };
 
 /* Constructor tags for `HandshakeStep`, `ReadOutcome` and `WriteOutcome`, in the order documented above. */
@@ -217,9 +236,10 @@ static lean_object *sctls_io_unit(void) { return lean_io_result_mk_ok(lean_box(0
 
 /* What the queue of OpenSSL errors below the failed call says about the refusal. */
 typedef struct {
-  int empty;          /* the queue held nothing */
-  int version;        /* a protocol-version refusal is present */
-  int unexpected_eof; /* the peer's stream ended without a close_notify */
+  int empty;             /* the queue held nothing */
+  int version;           /* a protocol-version refusal is present */
+  int unexpected_eof;    /* the peer's stream ended without a close_notify */
+  int identity_required; /* the TLS 1.3 certificate_required alert is present */
 } sctls_error_facts;
 
 /* Whether one OpenSSL reason names a protocol-version refusal. The list is the version-related subset OpenSSL
@@ -253,7 +273,7 @@ static int sctls_reason_is_version(int reason) {
 /* Drain the error queue, recording the facts the classification needs. OpenSSL's queue is per-thread and holds
    only the errors of the failed call, because each entry point clears it first. */
 static sctls_error_facts sctls_read_error_facts(void) {
-  sctls_error_facts facts = {1, 0, 0};
+  sctls_error_facts facts = {1, 0, 0, 0};
   for (unsigned long error = ERR_get_error(); error != 0; error = ERR_get_error()) {
     int reason = ERR_GET_REASON(error);
     facts.empty = 0;
@@ -265,8 +285,39 @@ static sctls_error_facts sctls_read_error_facts(void) {
       facts.unexpected_eof = 1;
     }
 #endif
+#ifdef SSL_R_TLSV13_ALERT_CERTIFICATE_REQUIRED
+    if (reason == SSL_R_TLSV13_ALERT_CERTIFICATE_REQUIRED) {
+      facts.identity_required = 1;
+    }
+#endif
   }
   return facts;
+}
+
+/* Whether the error queue below a failed client-key load says the key was readable but does not match the
+   certificate already in the context. OpenSSL's certificate check reports that condition as
+   `X509_R_KEY_VALUES_MISMATCH`, and some paths also raise `SSL_R_PRIVATE_KEY_MISMATCH`; either names the key
+   check rather than a key-file load failure. The queue is drained, so this is called only after that load has
+   already failed. */
+static int sctls_key_load_mismatch(void) {
+  int mismatch = 0;
+  for (unsigned long error = ERR_get_error(); error != 0; error = ERR_get_error()) {
+#if defined(X509_R_KEY_VALUES_MISMATCH) || defined(SSL_R_PRIVATE_KEY_MISMATCH)
+    int lib = ERR_GET_LIB(error);
+    int reason = ERR_GET_REASON(error);
+#endif
+#ifdef X509_R_KEY_VALUES_MISMATCH
+    if (lib == ERR_LIB_X509 && reason == X509_R_KEY_VALUES_MISMATCH) {
+      mismatch = 1;
+    }
+#endif
+#ifdef SSL_R_PRIVATE_KEY_MISMATCH
+    if (lib == ERR_LIB_SSL && reason == SSL_R_PRIVATE_KEY_MISMATCH) {
+      mismatch = 1;
+    }
+#endif
+  }
+  return mismatch;
 }
 
 /*! ## The ALPN list */
@@ -425,15 +476,24 @@ authority extends the platform roots rather than replacing them. A supplied path
 anchor and is refused as `setup`; a supplied file that exists but cannot be read is refused as `caFile`, and so is
 one that exists and is readable but cannot be loaded. Both refusals happen before any handshake byte is produced.
 A host whose platform store cannot be loaded and which supplies no file has no anchor at all and is refused as
-`setup`. A NUL between the content bytes of the host, the optional CA path, or the ALPN list cannot be represented
-by the C-string entry points that consume them, so all three are refused as `setup` before those calls; an empty
-host is refused the same way because it would configure no identity to check. Returns the handle, or the typed
-refusal, and releases everything it allocated on the way out. */
-LEAN_EXPORT lean_object *sctls_new(b_lean_obj_arg host_obj, b_lean_obj_arg ca_obj, b_lean_obj_arg alpn_obj) {
+`setup`. A NUL between the content bytes of the host, the optional CA path, the optional client certificate or
+key path, or the ALPN list cannot be represented by the C-string entry points that consume them, so all are
+refused as `setup` before those calls; an empty host is refused the same way because it would configure no
+identity to check. Supplying exactly one of the client certificate and key paths is likewise `setup`; when both
+are supplied the certificate and key are loaded into the context and checked against each other before any
+handshake byte, refused as `clientCertificate`, `clientKey`, or `clientKeyCheck` at the step that failed.
+Returns the handle, or the typed refusal, and releases everything it allocated on the way out. */
+LEAN_EXPORT lean_object *sctls_new(b_lean_obj_arg host_obj, b_lean_obj_arg ca_obj,
+                                   b_lean_obj_arg cert_obj, b_lean_obj_arg key_obj,
+                                   b_lean_obj_arg alpn_obj) {
   size_t host_length = lean_string_size(host_obj) - 1;
   const char *host = lean_string_cstr(host_obj);
   size_t ca_length = 0;
   const char *ca_file = sctls_option_string(ca_obj, &ca_length);
+  size_t cert_length = 0;
+  const char *cert_file = sctls_option_string(cert_obj, &cert_length);
+  size_t key_length = 0;
+  const char *key_file = sctls_option_string(key_obj, &key_length);
   size_t alpn_csv_length = lean_string_size(alpn_obj) - 1;
   const char *alpn_csv = lean_string_cstr(alpn_obj);
 
@@ -452,7 +512,14 @@ LEAN_EXPORT lean_object *sctls_new(b_lean_obj_arg host_obj, b_lean_obj_arg ca_ob
      refusal, and both are decided before any C-string call sees the input. */
   if (host_length == 0 || sctls_bytes_have_nul(host, host_length) ||
       (ca_file != NULL && sctls_bytes_have_nul(ca_file, ca_length)) ||
+      (cert_file != NULL && sctls_bytes_have_nul(cert_file, cert_length)) ||
+      (key_file != NULL && sctls_bytes_have_nul(key_file, key_length)) ||
       sctls_bytes_have_nul(alpn_csv, alpn_csv_length)) {
+    failure = SCTLS_ERROR_SETUP;
+    goto fail;
+  }
+  /* The identity is one pair: a session either presents both a certificate and its key or neither. */
+  if ((cert_file == NULL) != (key_file == NULL)) {
     failure = SCTLS_ERROR_SETUP;
     goto fail;
   }
@@ -504,6 +571,26 @@ LEAN_EXPORT lean_object *sctls_new(b_lean_obj_arg host_obj, b_lean_obj_arg ca_ob
   } else if (!defaults_loaded) {
     failure = SCTLS_ERROR_SETUP;
     goto fail;
+  }
+
+  /* The identity pair is loaded and checked here, before the session object exists, so a certificate it cannot
+     present is refused before any handshake byte. The context owns the parsed certificate and key; the single
+     cleanup path below releases them along with the context on every refusal. */
+  if (cert_file != NULL) {
+    if (SSL_CTX_use_certificate_chain_file(ctx, cert_file) != 1) {
+      failure = SCTLS_ERROR_CLIENT_CERTIFICATE;
+      goto fail;
+    }
+    if (SSL_CTX_use_PrivateKey_file(ctx, key_file, SSL_FILETYPE_PEM) != 1) {
+      /* The certificate is already loaded, so OpenSSL's own load path checks the key against it and reports a
+         key that parses but does not match as the key-check refusal. Any other failure is the key file. */
+      failure = sctls_key_load_mismatch() ? SCTLS_ERROR_CLIENT_KEY_CHECK : SCTLS_ERROR_CLIENT_KEY;
+      goto fail;
+    }
+    if (SSL_CTX_check_private_key(ctx) != 1) {
+      failure = SCTLS_ERROR_CLIENT_KEY_CHECK;
+      goto fail;
+    }
   }
 
   ssl = SSL_new(ctx);
@@ -719,7 +806,8 @@ LEAN_EXPORT lean_object *sctls_take_output(size_t handle) {
 `data` carries the bytes, `eof` means the peer's close_notify was received, and `wantRead`/`wantWrite` mean the
 caller must feed ciphertext or send output. A size of zero is a no-op that reports `wantRead`. A stream that
 ended without the peer's close_notify is refused as `truncated`; nothing else that reads as end-of-stream is
-accepted as a clean end. */
+accepted as a clean end. A peer that required a client identity is refused as `clientIdentityRequired` only for
+the TLS 1.3 certificate_required alert (reason 1116); the TLS 1.2 alert is not this constructor. */
 LEAN_EXPORT lean_object *sctls_read(size_t handle, size_t size) {
   sctls_session *session = (sctls_session *)handle;
   if (size == 0) {
@@ -758,6 +846,11 @@ LEAN_EXPORT lean_object *sctls_read(size_t handle, size_t size) {
   }
   if (facts.unexpected_eof || (error == SSL_ERROR_SYSCALL && facts.empty)) {
     return sctls_io_error(SCTLS_ERROR_TRUNCATED);
+  }
+  /* Only the TLS 1.3 certificate_required alert names a missing client identity. The TLS 1.2 alert has no
+     dedicated reason: it refuses the handshake and is reported as `handshake`, never as this constructor. */
+  if (facts.identity_required) {
+    return sctls_io_error(SCTLS_ERROR_CLIENT_IDENTITY_REQUIRED);
   }
   return sctls_io_error(SCTLS_ERROR_RECORD);
 }

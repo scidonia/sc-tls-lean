@@ -11,16 +11,23 @@
                    side's own close_notify through SSL_shutdown
     close-notify   send one plaintext message, then a close_notify through SSL_shutdown
     truncate       send one plaintext message, then end the TCP stream without a close_notify
+    report-subject after a successful handshake, send the RFC 2253 subject of the client certificate this
+                   peer actually observed, line-prefixed `client-subject=`, then send a close_notify
+    count-bytes    do no TLS at all: accept two connections, read each one's raw bytes until the client ends
+                   its write side, and answer that same connection with `connection=<n> bytes=<count>`
 
   Arguments:
     --port <n>         port to bind, 0 for an ephemeral one
     --cert <path>      PEM certificate chain
     --key <path>       PEM private key
     --alpn <protocol>  select this protocol when the client offers it, otherwise acknowledge nothing
-    --mode <mode>      echo (default), close-notify, truncate
+    --mode <mode>      echo (default), close-notify, truncate, report-subject, count-bytes
     --plaintext <text> message the close-notify and truncate modes send
     --min-proto <ver>  minimum protocol: tls1.0, tls1.2, or tls1.3
     --max-proto <ver>  maximum protocol: tls1.0, tls1.2, or tls1.3
+    --require-client-cert <ca>
+                       require a client certificate issued by this PEM authority; a client that presents none
+                       is refused by the handshake rather than served
 
   `--alpn` answers the client's ALPN extension with the client's selection callback semantics: it selects
   only from the client's list and acknowledges nothing when it finds no match.
@@ -54,6 +61,7 @@ typedef struct {
   const char *alpn;
   const char *mode;
   const char *plaintext;
+  const char *require_client_cert;
   int min_version;
   int max_version;
   int have_min;
@@ -116,11 +124,14 @@ static int parse_options(int argc, char **argv, peer_options *options) {
       options->alpn = value;
     } else if (strcmp(flag, "--mode") == 0) {
       if (strcmp(value, "echo") != 0 && strcmp(value, "close-notify") != 0 &&
-          strcmp(value, "truncate") != 0) {
+          strcmp(value, "truncate") != 0 && strcmp(value, "report-subject") != 0 &&
+          strcmp(value, "count-bytes") != 0) {
         fprintf(stderr, "peer: unknown mode %s\n", value);
         return 0;
       }
       options->mode = value;
+    } else if (strcmp(flag, "--require-client-cert") == 0) {
+      options->require_client_cert = value;
     } else if (strcmp(flag, "--plaintext") == 0) {
       options->plaintext = value;
     } else if (strcmp(flag, "--min-proto") == 0) {
@@ -234,6 +245,114 @@ static void serve_truncate(SSL *ssl, int connection, const char *text) {
   }
 }
 
+/* Report the RFC 2253 subject of the client certificate the handshake actually verified, as one structured
+   `client-subject=<subject>` line over the established session, then close the session cleanly. The client
+   reads this line through its own TLS session, so no separate file or poll is involved. */
+static void serve_report_subject(SSL *ssl) {
+  X509 *peer = SSL_get1_peer_certificate(ssl);
+  if (peer == NULL) {
+    fprintf(stderr, "peer: no client certificate was present to report\n");
+    ERR_clear_error();
+    return;
+  }
+  X509_NAME *name = X509_get_subject_name(peer);
+  BIO *memory = BIO_new(BIO_s_mem());
+  if (name == NULL || memory == NULL) {
+    report_openssl("client subject");
+    BIO_free(memory);
+    X509_free(peer);
+    return;
+  }
+  if (X509_NAME_print_ex(memory, name, 0, XN_FLAG_RFC2253) < 0) {
+    report_openssl("client subject");
+    BIO_free(memory);
+    X509_free(peer);
+    return;
+  }
+  char *data = NULL;
+  long length = BIO_get_mem_data(memory, &data);
+  if (length > 0) {
+    char line[1024];
+    int written = snprintf(line, sizeof line, "client-subject=%.*s\n", (int)length, data);
+    if (written <= 0 || written >= (int)sizeof line) {
+      fprintf(stderr, "peer: the observed client subject did not fit the report line\n");
+    } else if (SSL_write(ssl, line, written) <= 0) {
+      report_openssl("report write");
+    }
+  }
+  BIO_free(memory);
+  X509_free(peer);
+  if (SSL_shutdown(ssl) < 0) {
+    report_openssl("shutdown");
+  }
+}
+
+/* Send one complete raw line over a connection, without SIGPIPE if the client has already ended its side. */
+static int send_all(int connection, const char *data, size_t length) {
+  size_t offset = 0;
+  while (offset < length) {
+    ssize_t sent = send(connection, data + offset, length - offset, MSG_NOSIGNAL);
+    if (sent < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return 0;
+    }
+    offset += (size_t)sent;
+  }
+  return 1;
+}
+
+/* The byte-count detector: accept two connections in order, read each one's raw bytes until the client ends
+   its write side, and answer that same connection with its own labelled count. No TLS is involved, so the
+   count is the exact number of bytes the client put on the wire for that connection. */
+static int serve_count_bytes(int listen_fd) {
+  for (int connection_index = 1; connection_index <= 2; connection_index++) {
+    struct pollfd ready = {.fd = listen_fd, .events = POLLIN, .revents = 0};
+    int polled = poll(&ready, 1, PEER_ACCEPT_TIMEOUT_MS);
+    if (polled <= 0) {
+      fprintf(stderr, "peer: no client connected for connection %d\n", connection_index);
+      return 0;
+    }
+    int connection = accept(listen_fd, NULL, NULL);
+    if (connection < 0) {
+      fprintf(stderr, "peer: accept failed for connection %d: %s\n", connection_index, strerror(errno));
+      return 3;
+    }
+    set_socket_timeout(connection);
+
+    unsigned long long total = 0;
+    unsigned char buffer[4096];
+    for (;;) {
+      ssize_t gotten = recv(connection, buffer, sizeof buffer, 0);
+      if (gotten > 0) {
+        total += (unsigned long long)gotten;
+        continue;
+      }
+      if (gotten == 0) {
+        break;
+      }
+      if (errno == EINTR) {
+        continue;
+      }
+      fprintf(stderr, "peer: receive failed for connection %d: %s\n", connection_index, strerror(errno));
+      close(connection);
+      return 4;
+    }
+
+    char line[128];
+    int length = snprintf(line, sizeof line, "connection=%d bytes=%llu\n", connection_index, total);
+    if (length <= 0 || length >= (int)sizeof line) {
+      fprintf(stderr, "peer: the byte-count report did not fit its line\n");
+    } else if (!send_all(connection, line, (size_t)length)) {
+      fprintf(stderr, "peer: could not report connection %d: %s\n", connection_index, strerror(errno));
+    }
+    shutdown(connection, SHUT_WR);
+    close(connection);
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
   peer_options options;
   if (!parse_options(argc, argv, &options)) {
@@ -287,6 +406,12 @@ int main(int argc, char **argv) {
   }
   printf("peer: listening %s:%u\n", host, (unsigned)ntohs(address.sin_port));
   fflush(stdout);
+
+  if (strcmp(options.mode, "count-bytes") == 0) {
+    int counted = serve_count_bytes(listen_fd);
+    close(listen_fd);
+    return counted;
+  }
 
   struct pollfd ready = {.fd = listen_fd, .events = POLLIN, .revents = 0};
   int polled = poll(&ready, 1, PEER_ACCEPT_TIMEOUT_MS);
@@ -348,6 +473,15 @@ int main(int argc, char **argv) {
   if (options.alpn != NULL) {
     SSL_CTX_set_alpn_select_cb(context, select_alpn, (void *)options.alpn);
   }
+  if (options.require_client_cert != NULL) {
+    if (SSL_CTX_load_verify_locations(context, options.require_client_cert, NULL) != 1) {
+      report_openssl("client certificate authority");
+      SSL_CTX_free(context);
+      close(connection);
+      return 4;
+    }
+    SSL_CTX_set_verify(context, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+  }
 
   SSL *ssl = SSL_new(context);
   if (ssl == NULL) {
@@ -377,7 +511,9 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  if (strcmp(options.mode, "echo") == 0) {
+  if (strcmp(options.mode, "report-subject") == 0) {
+    serve_report_subject(ssl);
+  } else if (strcmp(options.mode, "echo") == 0) {
     serve_echo(ssl);
   } else if (strcmp(options.mode, "close-notify") == 0) {
     serve_close_notify(ssl, options.plaintext);
