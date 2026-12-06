@@ -15,7 +15,7 @@ archive is built, and never for the library alone.
 -/
 
 package tls where
-  version := v!"0.3.0"
+  version := v!"0.4.0"
   description := "An OpenSSL session bridge and a runtime-free TLS session for Lean 4."
   keywords := #["tls", "openssl", "ffi"]
   license := "Apache-2.0"
