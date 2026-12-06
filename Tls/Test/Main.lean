@@ -63,13 +63,28 @@
                   loopback connection carries zero raw bytes, and a matching-pair control's connection carries
                   a positive byte count through the same detector
     S11-mtls      a strict TLS 1.3 peer observes the subject of the exact configured client certificate; a
-                  no-identity session completes the handshake, an unpumped read only wants while the peer's
+                  no-identity session's client-side handshake reports `.complete`, the strict peer then
+                  refuses it with a `certificate_required` alert, an unpumped read only wants while that
                   alert is unfed, and the first terminal read after the wants are serviced is
                   `clientIdentityRequired`, while the valid-identity control does not; a TLS 1.2 strict peer
                   refuses the no-identity handshake as `handshake`
     S12-abandon   a session that accepted a short payload is abandoned with its queued ciphertext never sent:
                   no output remains, a later write fails naming `Tls.Session.write` and the abandonment,
                   `shutdown` reports `refused`, and the peer sees a truncated read with no received shutdown
+    S13-alert     the client-side handshake reports `.complete` after the client's Finished, the strict TLS 1.3
+                  peer then refuses the no-identity client with a `certificate_required` alert, and feeding that
+                  alert without a read first reports the same clientIdentityRequired from `failure?` and the
+                  following read
+    S13-buffered  the peer's complete early response stays readable in order after the caller's transport write
+                  fails, and `failure?` reports none
+    S13-idle      an established idle session reports none from `failure?` and `wantRead` from the read
+    S13-abort     a peer that ends without an alert or close_notify reports none from `failure?` and truncated
+                  from the read
+    S13-other-alert a TLS 1.2 peer answers a post-handshake ChangeCipherSpec with a fatal alert and `failure?`
+                  reports the existing `record` mapping, which the read replays
+    S13-record    a malformed record fed without a peer reports none from `failure?` and record from the read
+    S13-released  `failure?` on a freed session fails with an error naming `Tls.Session.failure?`
+    S13-abandoned `failure?` on an abandoned session reports none
 
   Each peer-specific refusal is paired with an affirmative control that differs from it in exactly one input,
   inside the same driver run: `C2-trusted` for `C2` (only client trust changes), `C3-name-match` for `C3` (only
@@ -123,7 +138,8 @@ inductive BridgeError where
   | clientIdentityRequired
   deriving BEq, Repr
 
-/-- One handshake step: the session is established, or it needs input, or it produced output to send. -/
+/-- One handshake step: the local client's handshake is complete, though the peer may still refuse it with an
+    alert, or it needs input, or it produced output to send. -/
 inductive HandshakeStep where
   | complete
   | wantInput
@@ -252,6 +268,8 @@ private structure Options where
   peerPortNoIdentity : Option String := none
   /-- The strict TLS 1.2 peer a no-identity session is refused by. -/
   peerPortTls12 : Option String := none
+  /-- The complete early response the buffered-response peer was configured to send. -/
+  bufferedResponse : Option String := none
 
 /-- The peer identity the suite asks for unless a case names another; the fixture certificate must carry this
     DNS name. -/
@@ -513,6 +531,8 @@ private partial def parseOptions (args : List String) (options : Options) :
         parseOptions rest { options with peerPortNoIdentity := some value }
       else if flag == "--peer-port-tls12" then
         parseOptions rest { options with peerPortTls12 := some value }
+      else if flag == "--buffered-response" then
+        parseOptions rest { options with bufferedResponse := some value }
       else
         throw s!"unknown argument {flag}"
 
@@ -875,6 +895,24 @@ private partial def drainSessionOutput (session : Tls.Session) (peer : Peer) (fu
     peer.send bytes
     drainSessionOutput session peer (fuel - 1)
 
+/-- Every byte the peer sends before it reports its transport end, collected in order. Only `recv = none` is
+    that end: a receive failure such as the deadline propagates, so a timeout or a reset is never read as an
+    orderly end of the stream. -/
+private partial def receiveAllBytes (peer : Peer) (received : ByteArray) (fuel : Nat) :
+    IO ByteArray := do
+  if fuel = 0 then
+    throw (IO.userError "the peer did not end its transport")
+  match ← peer.recv with
+  | none => pure received
+  | some bytes => receiveAllBytes peer (received ++ bytes) (fuel - 1)
+
+/-- Whether one transport write fails, so a caller can keep its session state while recording the failure. -/
+private def transportWriteFails (peer : Peer) (bytes : ByteArray) : IO Bool :=
+  try
+    peer.send bytes
+    pure false
+  catch _ => pure true
+
 private inductive SessionHandshake where
   | complete
   | refused (error : Tls.Error)
@@ -1208,6 +1246,319 @@ private def caseS12Abandon (options : Options) : IO CaseResult := do
                   return .fail s!"the shutdown reported {describeSessionShutdown outcome}, expected refused after abandonment"
     finally
       Tls.Session.free session
+
+/-! ## Failure observation cases
+
+These cases drive the public `Tls.Session.failure?`, which observes a terminal TLS refusal without consuming
+buffered plaintext. The peer cases use the existing local OpenSSL peer on loopback; the record case supplies
+malformed bytes through the public `feed` boundary and needs no peer. -/
+
+/-- The refusal a public read carries, or why the read did not reach one. -/
+private def describeReadRefusal : Except Tls.Error Tls.ReadOutcome → String
+  | .error error => describeSessionError error
+  | .ok .eof => "eof"
+  | .ok .wantRead => "wantRead"
+  | .ok .wantWrite => "wantWrite"
+  | .ok (.data bytes) => s!"{bytes.size} plaintext byte(s)"
+
+/-- Feed the peer's chunks and query `failure?` after each, stopping as soon as it reports a fatal alert. A
+    transport end or a receive failure before that alert is a failure of the case, never an end of input, so a
+    later reset after the alert is neither consumed nor mistaken for one. -/
+private partial def feedUntilAlert (session : Tls.Session) (peer : Peer) (fuel : Nat) :
+    IO (Except String Tls.Error) := do
+  if fuel = 0 then
+    return .error "the peer sent no fatal alert before the pump fuel ran out"
+  let received : Option ByteArray ← try
+      peer.recv
+    catch error =>
+      return .error s!"the transport failed before the peer's fatal alert: {IO.Error.toString error}"
+  match received with
+  | none => return .error "the peer ended its transport before sending a fatal alert"
+  | some bytes =>
+      match ← Tls.Session.feed session bytes with
+      | .error error =>
+          return .error s!"feeding the peer's bytes was refused with {describeSessionError error}"
+      | .ok _ =>
+          match ← Tls.Session.failure? session with
+          | some error => return .ok error
+          | none => feedUntilAlert session peer (fuel - 1)
+
+/-- The collector accepts only `recv = none` as the transport's end: the preloaded marker survives that report,
+    while the deadline error a silent peer raises must propagate rather than be returned as the marker. -/
+private def checkReceiveCollector (fuel : Nat) : IO (Except String Unit) := do
+  let marker : ByteArray := "preloaded collector marker".toUTF8
+  let endedPeer : Peer :=
+    { send := fun _ => pure ()
+      recv := pure none
+      shutdown := pure () }
+  let ended ← receiveAllBytes endedPeer marker fuel
+  if ended != marker then
+    return .error "the collector dropped the preloaded bytes when the peer reported its transport end"
+  let silentPeer : Peer :=
+    { send := fun _ => pure ()
+      recv := throw (IO.userError "the peer sent nothing before the deadline")
+      shutdown := pure () }
+  try
+    let collected ← receiveAllBytes silentPeer marker fuel
+    return .error s!"the collector returned {collected.size} byte(s) after a receive deadline instead of propagating it"
+  catch error =>
+    let message := IO.Error.toString error
+    if message.contains "the peer sent nothing before the deadline" then
+      return .ok ()
+    else
+      return .error s!"the collector raised '{message}' instead of the receive deadline"
+
+/-- S13-alert: a no-identity session's client-side handshake reports `.complete` once it has sent its Finished
+    message, but the strict peer answers with a `certificate_required` alert instead of accepting the session.
+    The alert chunks are fed without a read first and `failure?` stops the pump as soon as it reports that
+    refusal; the following read replays the same typed refusal rather than reporting an end. -/
+private def caseS13Alert (options : Options) : IO CaseResult := do
+  withPeer options fun peer => do
+    let session ← match ← openSession options #[] with
+      | .ok session => pure session
+      | .error message => return .fail message
+    try
+      match ← pumpSessionHandshake session peer false pumpFuel with
+      | .refused error => return .fail s!"the handshake was refused with {describeSessionError error}"
+      | .stuck reason => return .fail reason
+      | .complete => do
+          match ← feedUntilAlert session peer pumpFuel with
+          | .error reason => return .fail reason
+          | .ok alertError => do
+              let readOutcome ← Tls.Session.read session 1024
+              match readOutcome with
+              | .error replayError =>
+                  if alertError != replayError then
+                    return .fail s!"failure? observed {describeSessionError alertError} but the following read was refused with {describeSessionError replayError}"
+                  if alertError != .clientIdentityRequired then
+                    return .fail s!"failure? and the following read both reported {describeSessionError alertError}, expected clientIdentityRequired"
+                  return .pass
+              | outcome =>
+                  return .fail s!"failure? observed {describeSessionError alertError}, but the following read was {describeReadRefusal outcome}"
+    finally
+      Tls.Session.free session
+
+/-- S13-other-alert: after a TLS 1.2 handshake, the caller sends a ChangeCipherSpec record the established
+    session never expects. The peer answers it with a fatal alert; the alert chunks are fed without a read
+    first, `failure?` stops the pump as soon as it reports the alert, and the following read replays the same
+    existing `.record` refusal. -/
+private def caseS13OtherAlert (options : Options) : IO CaseResult := do
+  withPeer options fun peer => do
+    let session ← match ← openSession options #[] with
+      | .ok session => pure session
+      | .error message => return .fail message
+    try
+      match ← pumpSessionHandshake session peer false pumpFuel with
+      | .refused error => return .fail s!"the handshake was refused with {describeSessionError error}"
+      | .stuck reason => return .fail reason
+      | .complete => do
+          -- A ChangeCipherSpec record after the handshake is not expected at this point in the stream, so the
+          -- peer must refuse it with a fatal alert instead of treating it as application input.
+          let unexpectedCcs : ByteArray := ByteArray.mk #[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]
+          try
+            peer.send unexpectedCcs
+          catch error =>
+            return .fail s!"sending the post-handshake ChangeCipherSpec failed: {IO.Error.toString error}"
+          match ← feedUntilAlert session peer pumpFuel with
+          | .error reason => return .fail reason
+          | .ok alertError => do
+              let readOutcome ← Tls.Session.read session 1024
+              match readOutcome with
+              | .error replayError =>
+                  if alertError != .record then
+                    return .fail s!"failure? reported {describeSessionError alertError}, expected the existing record mapping for the peer's fatal alert"
+                  if replayError != alertError then
+                    return .fail s!"failure? observed {describeSessionError alertError} but the following read was refused with {describeSessionError replayError}"
+                  return .pass
+              | outcome =>
+                  return .fail s!"failure? observed {describeSessionError alertError}, but the following read was {describeReadRefusal outcome}"
+    finally
+      Tls.Session.free session
+
+/-- S13-buffered: the peer sends its complete response and then ends the transport; the caller's transport
+    write of the request fails. Every response byte the peer sent is fed, `failure?` reports no failure while
+    the plaintext is still buffered, and the reads return exactly that response in order. -/
+private def caseS13Buffered (options : Options) : IO CaseResult := do
+  match ← checkReceiveCollector pumpFuel with
+  | .error reason => return .fail reason
+  | .ok () => pure ()
+  let expected ← match options.bufferedResponse with
+    | some text => pure text.toUTF8
+    | none => return .fail "this case needs --buffered-response <the peer's response plaintext>"
+  withPeer options fun peer => do
+    let session ← match ← openSession options #[] with
+      | .ok session => pure session
+      | .error message => return .fail message
+    try
+      match ← pumpSessionHandshake session peer false pumpFuel with
+      | .refused error => return .fail s!"the handshake was refused with {describeSessionError error}"
+      | .stuck reason => return .fail reason
+      | .complete => do
+          let responseCiphertext ← receiveAllBytes peer ByteArray.empty pumpFuel
+          match ← Tls.Session.feed session responseCiphertext with
+          | .error error =>
+              return .fail s!"feeding the peer's response was refused with {describeSessionError error}"
+          | .ok _ => pure ()
+          Tls.Session.inputEof session
+          -- The peer has ended, so the caller's transport refuses the request ciphertext the session queues.
+          let endedPeer : Peer :=
+            { peer with send := fun _ => throw (IO.userError "the transport write failed") }
+          let writeFailure ←
+            match ← Tls.Session.write session "caller request".toUTF8 0 with
+            | .error error =>
+                pure (some s!"the session refused the write with {describeSessionError error}")
+            | .ok .wantRead => pure (some "the write wanted input before queueing the request")
+            | .ok .wantWrite => pure (some "the write wanted output before queueing the request")
+            | .ok (.written count) =>
+                if count.toNat = 0 then
+                  pure (some "the write accepted no bytes")
+                else do
+                  let ciphertext ← Tls.Session.takeOutput session
+                  if ciphertext.isEmpty then
+                    pure (some "the write queued no ciphertext for the transport")
+                  else if ← transportWriteFails endedPeer ciphertext then
+                    pure none
+                  else
+                    pure (some "the transport accepted the queued ciphertext")
+          match writeFailure with
+          | some reason => return .fail s!"the caller's transport write did not fail: {reason}"
+          | none => pure ()
+          match ← Tls.Session.failure? session with
+          | some error =>
+              return .fail s!"failure? reported {describeSessionError error} while the peer's complete response was still buffered"
+          | none => pure ()
+          let (received, stop) ← readSessionToEnd session peer true ByteArray.empty pumpFuel
+          match stop with
+          | .refused .truncated =>
+              if received.toList == expected.toList then
+                return .pass
+              else
+                return .fail s!"the reads returned {received.size} bytes that did not match the peer's {expected.size}-byte response in order"
+          | .refused error =>
+              return .fail s!"the read was refused with {describeSessionError error}, expected the peer's truncated end"
+          | .clean =>
+              return .fail "the read reported a clean end for a peer that sent no close_notify"
+          | .stuck reason => return .fail reason
+    finally
+      Tls.Session.free session
+
+/-- S13-idle: on an established but idle session, `failure?` reports no failure and the read keeps its existing
+    `wantRead` outcome. -/
+private def caseS13Idle (options : Options) : IO CaseResult := do
+  withPeer options fun peer => do
+    let session ← match ← openSession options #[] with
+      | .ok session => pure session
+      | .error message => return .fail message
+    try
+      match ← pumpSessionHandshake session peer false pumpFuel with
+      | .refused error => return .fail s!"the handshake was refused with {describeSessionError error}"
+      | .stuck reason => return .fail reason
+      | .complete => do
+          match ← Tls.Session.failure? session with
+          | some error =>
+              return .fail s!"failure? reported {describeSessionError error} for an idle session"
+          | none => pure ()
+          match ← Tls.Session.read session 1024 with
+          | .ok .wantRead => return .pass
+          | outcome => return .fail s!"the read after failure? was {describeReadRefusal outcome}, expected wantRead"
+    finally
+      Tls.Session.free session
+
+/-- S13-abort: the peer ends the transport with no TLS alert and no close_notify. After every received byte is
+    fed and the end is reported, `failure?` reports no failure, while the read still names the truncation. -/
+private def caseS13Abort (options : Options) : IO CaseResult := do
+  match ← checkReceiveCollector pumpFuel with
+  | .error reason => return .fail reason
+  | .ok () => pure ()
+  withPeer options fun peer => do
+    let session ← match ← openSession options #[] with
+      | .ok session => pure session
+      | .error message => return .fail message
+    try
+      match ← pumpSessionHandshake session peer false pumpFuel with
+      | .refused error => return .fail s!"the handshake was refused with {describeSessionError error}"
+      | .stuck reason => return .fail reason
+      | .complete => do
+          let remaining ← receiveAllBytes peer ByteArray.empty pumpFuel
+          match ← Tls.Session.feed session remaining with
+          | .error error =>
+              return .fail s!"feeding the peer's last bytes was refused with {describeSessionError error}"
+          | .ok _ => pure ()
+          Tls.Session.inputEof session
+          match ← Tls.Session.failure? session with
+          | some error =>
+              return .fail s!"failure? reported {describeSessionError error} for a peer that ended without an alert"
+          | none => pure ()
+          match ← Tls.Session.read session 1024 with
+          | .error .truncated => return .pass
+          | outcome =>
+              return .fail s!"the read after the alert-free end was {describeReadRefusal outcome}, expected truncated"
+    finally
+      Tls.Session.free session
+
+/-- A complete TLS handshake record carrying an unknown handshake message type. The session can parse the
+    record and must refuse it as a record failure; it is neither an alert nor an end of the transport. -/
+private def malformedRecord : ByteArray :=
+  ByteArray.mk #[0x16, 0x03, 0x03, 0x00, 0x04, 0x42, 0x00, 0x00, 0x00]
+
+/-- S13-record: a session with no peer is fed a malformed TLS record through the public `feed`. `failure?`
+    reports no failure because the stream failure is not an alert the peer stated, while the following read
+    names the record failure. -/
+private def caseS13Record (options : Options) : IO CaseResult := do
+  let session ← match ← openSession options #[] with
+    | .ok session => pure session
+    | .error message => return .fail message
+  try
+    match ← Tls.Session.feed session malformedRecord with
+    | .error error =>
+        return .fail s!"feeding the malformed record was refused with {describeSessionError error}"
+    | .ok _ => pure ()
+    match ← Tls.Session.failure? session with
+    | some error =>
+        return .fail s!"failure? reported {describeSessionError error} for a stream failure that is not an alert"
+    | none => pure ()
+    match ← Tls.Session.read session 1024 with
+    | .error .record => return .pass
+    | outcome =>
+        return .fail s!"the read after the malformed record was {describeReadRefusal outcome}, expected record"
+  finally
+    Tls.Session.free session
+
+/-- S13-released: `failure?` on a freed session fails with the operation-naming error instead of reaching the
+    released native handle or returning normally. -/
+private def caseS13Released (options : Options) : IO CaseResult := do
+  let session ← match ← openSession options #[] with
+    | .ok session => pure session
+    | .error message => return .fail message
+  Tls.Session.free session
+  let captured : Option String ← try
+      let _ ← Tls.Session.failure? session
+      pure none
+    catch error =>
+      pure (some (IO.Error.toString error))
+  match captured with
+  | none =>
+      return .fail "failure? on a freed session returned normally instead of failing"
+  | some message =>
+      if message.contains "Tls.Session.failure?" && message.contains "already freed" then
+        return .pass
+      else
+        return .fail s!"the post-free failure? raised '{message}', which does not name Tls.Session.failure?"
+
+/-- S13-abandoned: `failure?` on an abandoned session reports no failure. Whether the abandoned branch reaches
+    the bridge is a source property of the dispatcher, not something this case asserts internally. -/
+private def caseS13Abandoned (options : Options) : IO CaseResult := do
+  let session ← match ← openSession options #[] with
+    | .ok session => pure session
+    | .error message => return .fail message
+  try
+    Tls.Session.abandon session
+    match ← Tls.Session.failure? session with
+    | none => return .pass
+    | some error =>
+        return .fail s!"failure? reported {describeSessionError error} for an abandoned session"
+  finally
+    Tls.Session.free session
 
 /-! ## Client identity cases
 
@@ -1729,6 +2080,22 @@ private def runCase (options : Options) : IO CaseResult := do
     caseS10Refused options
   else if options.caseName == "S12-abandon" then
     caseS12Abandon options
+  else if options.caseName == "S13-alert" then
+    caseS13Alert options
+  else if options.caseName == "S13-buffered" then
+    caseS13Buffered options
+  else if options.caseName == "S13-idle" then
+    caseS13Idle options
+  else if options.caseName == "S13-abort" then
+    caseS13Abort options
+  else if options.caseName == "S13-other-alert" then
+    caseS13OtherAlert options
+  else if options.caseName == "S13-record" then
+    caseS13Record options
+  else if options.caseName == "S13-released" then
+    caseS13Released options
+  else if options.caseName == "S13-abandoned" then
+    caseS13Abandoned options
   else if options.caseName == "S11-incomplete-pair" then
     caseS11IncompletePair options
   else if options.caseName == "S11-cert-load" then

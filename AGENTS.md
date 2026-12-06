@@ -35,6 +35,29 @@
     loopback reporting echo peer, writes a short payload and abandons it with the queued ciphertext neither
     taken nor sent, checks the abandoned output/write/shutdown surface, and requires the peer's one structured
     ending line to be `peer: stream=truncated received_shutdown=0`.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S13-alert` — a no-identity session's client-side
+    handshake reports `.complete` once its Finished is sent, and the strict TLS 1.3 peer then refuses the
+    no-identity client with a `certificate_required` alert. The case feeds the peer's alert without a read
+    first, queries `failure?`, and requires `.clientIdentityRequired` from it; the following read replays that
+    same typed refusal rather than an end.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S13-buffered` — after the peer's complete early
+    response and a failed caller transport write of the queued request, `failure?` reports no failure while that
+    plaintext is still buffered, and the reads return exactly the peer's response in order before the read
+    reports the truncated end of a peer that sent no `close_notify`.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S13-idle` — an established but idle session
+    reports no failure from `failure?`, and the following read keeps its existing `wantRead` outcome.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S13-abort` — a peer that ends without an alert or
+    `close_notify` reports no failure from `failure?`, while the read still reports `.truncated`.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S13-other-alert` — after a TLS 1.2 handshake, a
+    raw post-handshake ChangeCipherSpec written to the echo peer is refused by it with a fatal alert; feeding
+    the peer's alert without a read first reports `.record` from `failure?`, and the following read replays that
+    same refusal.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S13-record` — a malformed record fed without a
+    peer reports no failure from `failure?`, while the read still reports `.record`.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S13-released` — `failure?` on a freed session
+    raises an `IO.Error` naming `Tls.Session.failure?` and the release, instead of reaching the released handle.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S13-abandoned` — `failure?` on an abandoned
+    session reports no failure.
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh` — C1–C8, the bridge contracts and their same-run
     positive controls.
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh --valgrind` — the bridge run under memcheck plus the
@@ -73,6 +96,24 @@
   taken or sent: `takeOutput` reports no output, a later `write` fails with an `IO.Error` naming
   `Tls.Session.write` and the abandonment, `shutdown` reports `refused` and queues no alert, and the
   reporting strict peer ends with the one structured line `peer: stream=truncated received_shutdown=0`.
+- `S13-alert` — a no-identity session's client-side handshake reports `.complete` once its Finished is sent,
+  and the strict TLS 1.3 peer then refuses the no-identity client with a `certificate_required` alert. The
+  alert bytes are fed without a read first, `failure?` reports `.clientIdentityRequired`, and the following
+  read error is that same value rather than `eof`.
+- `S13-buffered` — the peer sends one complete response and ends the transport, and the caller's transport
+  write of the queued request fails. `failure?` reports none while that plaintext is still buffered, the
+  reads return exactly the response the peer sent, in order, and then report `.truncated`.
+- `S13-idle` — after a completed handshake with a silent peer, `failure?` reports none and the read keeps its
+  `wantRead` outcome.
+- `S13-abort` — a peer ends the transport without an alert or `close_notify`; after the received bytes are fed
+  and the end reported, `failure?` reports none while the read reports `.truncated`.
+- `S13-other-alert` — after a TLS 1.2 handshake, a raw post-handshake ChangeCipherSpec written to the echo peer
+  is refused by it with a fatal alert; the peer's alert bytes are fed without a read first, `failure?` reports
+  `.record`, and the following read replays that same refusal.
+- `S13-record` — a malformed TLS record is fed through the public `feed` with no peer; `failure?` reports none
+  while the read reports `.record`.
+- `S13-released` — after `free`, `failure?` raises an `IO.Error` naming `Tls.Session.failure?` and the release.
+- `S13-abandoned` — after `abandon`, `failure?` reports none.
 - `FC1` — not shipped: C5 preflight and trust-anchor path classification.
 - `FC2` — not shipped: Valgrind missing, malformed, duplicate, and valid count controls.
 - `FC3` — not shipped: successful-child stderr suppression.

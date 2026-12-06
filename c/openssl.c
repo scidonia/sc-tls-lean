@@ -68,7 +68,8 @@
                                    TLS 1.3 certificate_required alert (reason 1116), never the TLS 1.2 alert
 
     HandshakeStep           tag   meaning
-    complete                0     the peer verified and the session is established
+    complete                0     this client's local handshake finished and configured peer verification passed;
+                                 not the peer accepting the client's identity
     wantInput               1     more ciphertext must be fed before the handshake can advance
     wantOutput              2     ciphertext was produced and must be sent before the handshake can advance
 
@@ -166,6 +167,12 @@ typedef struct {
   unsigned char *alpn_offer;
   size_t alpn_offer_length;
   int complete;
+  /* A terminal refusal `sctls_failure` observed and classified, replayed before the next `SSL_read`.
+     `failure_recorded` stays 0 until a peek reaches a terminal break: a fatal alert, an unexpected end, or a
+     terminal record failure. `failure_alert` marks the fatal alert, the only one `failure?` reports. */
+  int failure_recorded;
+  unsigned failure_tag;
+  int failure_alert;
 } sctls_session;
 
 /*! ## Lean value construction
@@ -198,6 +205,16 @@ static lean_object *sctls_mk_except_ok(lean_object *value) {
   lean_object *result = lean_alloc_ctor(1, 1, 0);
   lean_ctor_set(result, 0, value);
   return result;
+}
+
+/* `Option.none`. */
+static lean_object *sctls_mk_option_none(void) { return sctls_mk_ctor(0); }
+
+/* `Option.some (Error tag)`. */
+static lean_object *sctls_mk_option_error(unsigned tag) {
+  lean_object *some = lean_alloc_ctor(1, 1, 0);
+  lean_ctor_set(some, 0, sctls_box_enum(tag));
+  return some;
 }
 
 /* `ReadOutcome.data bytes`, taking ownership of `bytes`. */
@@ -240,6 +257,7 @@ typedef struct {
   int version;           /* a protocol-version refusal is present */
   int unexpected_eof;    /* the peer's stream ended without a close_notify */
   int identity_required; /* the TLS 1.3 certificate_required alert is present */
+  int alert;             /* a fatal alert the peer sent is present */
 } sctls_error_facts;
 
 /* Whether one OpenSSL reason names a protocol-version refusal. The list is the version-related subset OpenSSL
@@ -273,13 +291,21 @@ static int sctls_reason_is_version(int reason) {
 /* Drain the error queue, recording the facts the classification needs. OpenSSL's queue is per-thread and holds
    only the errors of the failed call, because each entry point clears it first. */
 static sctls_error_facts sctls_read_error_facts(void) {
-  sctls_error_facts facts = {1, 0, 0, 0};
+  sctls_error_facts facts = {1, 0, 0, 0, 0};
   for (unsigned long error = ERR_get_error(); error != 0; error = ERR_get_error()) {
     int reason = ERR_GET_REASON(error);
     facts.empty = 0;
     if (sctls_reason_is_version(reason)) {
       facts.version = 1;
     }
+#ifdef SSL_AD_REASON_OFFSET
+    /* A fatal alert the peer sent is queued as an SSL-library error whose reason is `SSL_AD_REASON_OFFSET`
+       plus the alert description; close_notify (description 0) is accepted as the end of the stream instead. */
+    if (ERR_GET_LIB(error) == ERR_LIB_SSL && reason > SSL_AD_REASON_OFFSET
+        && reason <= SSL_AD_REASON_OFFSET + 255) {
+      facts.alert = 1;
+    }
+#endif
 #ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
     if (reason == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
       facts.unexpected_eof = 1;
@@ -652,6 +678,9 @@ LEAN_EXPORT lean_object *sctls_new(b_lean_obj_arg host_obj, b_lean_obj_arg ca_ob
   session->alpn_offer = alpn_wire;
   session->alpn_offer_length = alpn_length;
   session->complete = 0;
+  session->failure_recorded = 0;
+  session->failure_tag = SCTLS_ERROR_RECORD;
+  session->failure_alert = 0;
   /* The session owns the wire offer from here on; `sctls_free` is the only other place that releases it. */
   alpn_wire = NULL;
   return sctls_io_ok(sctls_mk_except_ok(lean_box_usize((size_t)session)));
@@ -672,7 +701,9 @@ fail:
 
 /*! ## Advance the handshake
 
-`complete` means the peer's chain and name were verified and the session is established; `wantInput` and
+`complete` means this client's side of the handshake finished and the configured peer verification passed:
+the peer's chain and name were checked locally. It does not mean the peer accepted the client's identity, and
+a strict TLS 1.3 peer may still send `certificate_required` after the client's Finished. `wantInput` and
 `wantOutput` mean the caller must feed ciphertext or send what `sctls_take_output` reports. A refusal is the
 typed check that refused the peer.
 
@@ -816,6 +847,13 @@ LEAN_EXPORT lean_object *sctls_read(size_t handle, size_t size) {
   if (size > SCTLS_IO_LIMIT) {
     size = SCTLS_IO_LIMIT;
   }
+  /* A terminal break `sctls_failure` classified is replayed, so a later `read` answers the same way whether or
+     not `failure?` looked first. For an alert its record was consumed by the peek, and `SSL_read` would
+     otherwise see only the received shutdown and report a clean end. The peek recorded only when it found no
+     plaintext, so replaying never hides a readable byte. */
+  if (session->failure_recorded) {
+    return sctls_io_error(session->failure_tag);
+  }
   unsigned char *buffer = malloc(size);
   if (buffer == NULL) {
     return sctls_io_error(SCTLS_ERROR_ALLOCATION);
@@ -853,6 +891,76 @@ LEAN_EXPORT lean_object *sctls_read(size_t handle, size_t size) {
     return sctls_io_error(SCTLS_ERROR_CLIENT_IDENTITY_REQUIRED);
   }
   return sctls_io_error(SCTLS_ERROR_RECORD);
+}
+
+/* Classify what a peek observed. `alert_out` distinguishes the fatal alert the peer sent, which is the only
+   classification `failure?` reports; a terminal record failure and an unexpected end are still recorded so
+   `read` reports `record` or `truncated` rather than a clean end. An orderly close is left to `read` as `eof`,
+   so it is not recorded at all. */
+static int sctls_failure_tag(sctls_session *session, int error, sctls_error_facts facts,
+                             unsigned *tag_out, int *alert_out) {
+  int received_shutdown = (SSL_get_shutdown(session->ssl) & SSL_RECEIVED_SHUTDOWN) != 0;
+  if (facts.alert) {
+    *tag_out = facts.identity_required ? SCTLS_ERROR_CLIENT_IDENTITY_REQUIRED : SCTLS_ERROR_RECORD;
+    *alert_out = 1;
+    return 1;
+  }
+  *alert_out = 0;
+  if (received_shutdown && (error == SSL_ERROR_ZERO_RETURN || error == SSL_ERROR_SYSCALL)) {
+    return 0;
+  }
+  if (facts.unexpected_eof || (error == SSL_ERROR_SYSCALL && facts.empty)) {
+    *tag_out = SCTLS_ERROR_TRUNCATED;
+    return 1;
+  }
+  *tag_out = SCTLS_ERROR_RECORD;
+  return 1;
+}
+
+/*! ## Observe a terminal TLS refusal without consuming input
+
+`some error` means the peer sent a fatal alert, and carries the `Error` the read path assigns to it. `none`
+means the session has no fatal alert to report: the peek found buffered plaintext, the session is idle and
+wants more input, the transport closed in an orderly way, or the peek reached a terminal record failure or an
+unexpected end, which are failures of the stream rather than a refusal the peer stated.
+
+The peek is non-consuming: plaintext it finds stays readable. A terminal break the peek reaches is recorded and
+`sctls_read` replays its classification, so `read` answers the same way whether or not `failure?` looked first;
+for an alert, whose record the peek consumes, the replay is also what prevents a later `read` from reporting a
+clean end. Once recorded, `read` returns the same `Error` on every later call; only a fatal alert is also
+returned by this call. */
+LEAN_EXPORT lean_object *sctls_failure(size_t handle) {
+  sctls_session *session = (sctls_session *)handle;
+  if (session->failure_recorded) {
+    if (session->failure_alert) {
+      return sctls_io_ok(sctls_mk_option_error(session->failure_tag));
+    }
+    return sctls_io_ok(sctls_mk_option_none());
+  }
+  ERR_clear_error();
+  unsigned char byte = 0;
+  int count = SSL_peek(session->ssl, &byte, 1);
+  if (count > 0) {
+    ERR_clear_error();
+    return sctls_io_ok(sctls_mk_option_none());
+  }
+  int error = SSL_get_error(session->ssl, count);
+  if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE) {
+    ERR_clear_error();
+    return sctls_io_ok(sctls_mk_option_none());
+  }
+  unsigned tag = SCTLS_ERROR_RECORD;
+  int alert = 0;
+  if (!sctls_failure_tag(session, error, sctls_read_error_facts(), &tag, &alert)) {
+    return sctls_io_ok(sctls_mk_option_none());
+  }
+  session->failure_recorded = 1;
+  session->failure_tag = tag;
+  session->failure_alert = alert;
+  if (alert) {
+    return sctls_io_ok(sctls_mk_option_error(tag));
+  }
+  return sctls_io_ok(sctls_mk_option_none());
 }
 
 /*! ## Encrypt from an offset
