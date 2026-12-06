@@ -34,9 +34,11 @@ non-blocking.
 
 ```lean
 structure Config where
-  host   : String
-  caFile : Option String := none
-  alpn   : Array String := #[]
+  host           : String
+  caFile         : Option String := none
+  clientCertFile : Option String := none
+  clientKeyFile  : Option String := none
+  alpn           : Array String := #[]
 
 opaque Session : Type
 
@@ -64,287 +66,248 @@ inductive ShutdownOutcome
 def Session.read (s : Session) (max : Nat) : IO (Except Error ReadOutcome)
 def Session.write (s : Session) (plaintext : ByteArray) (offset : USize := 0) : IO (Except Error WriteOutcome)
 def Session.takeOutput (s : Session) : IO ByteArray
+def Session.abandon (s : Session) : IO Unit
+def Session.hasIdentity (s : Session) : IO Bool
 def Session.negotiatedAlpn (s : Session) : IO (Option String)
 def Session.shutdown (s : Session) : IO ShutdownOutcome
 def Session.free (s : Session) : IO Unit
 ```
+
+`clientCertFile` and `clientKeyFile` are PEM paths that must be supplied together; supplying one
+without the other is `setup`, and a load that fails names the certificate, the key, or the key
+check. With neither supplied, the session behaves exactly as it does today. `hasIdentity` reports
+whether a session carried an identity.
+
+`abandon` reports that the caller is giving up an in-flight send. From then on `shutdown` reports
+`refused` and queues no alert, so the caller records an abrupt close rather than one the peer cannot
+parse. A session whose output was all delivered is unaffected: `shutdown` still reports `queued` and
+the peer observes `close_notify`.
+
+`Error` keeps the existing constructor order and gains `clientCertificate`, `clientKey`,
+`clientKeyCheck`, and `clientIdentityRequired` after it, so the native tag order documented in
+`c/openssl.c` stays stable.
 
 `HandshakeStep` distinguishes "complete" from "wants more ciphertext in" and "has ciphertext to
 send out", so a pump never blocks. Concurrency contract: a caller serialises calls into one
 session; it may use one direction at a time per session, and `Policy` states when a stream ends
 cleanly and when it is truncated.
 
-## Items
+## Release plan
+
+Version 0.4.0 closes the two open issues. `#10` adds an optional client identity so a session can
+present mTLS credentials. `#8` gets an explicit abandon path: a caller that gives up a send records
+an abrupt close instead of one the peer cannot parse, and the measured OpenSSL limit that rules out
+a clean close after a skipped record is documented.
+
+The close change is additive: a caller that abandons a send calls `Session.abandon`, after which
+`shutdown` reports `refused` and queues no alert. A measurement on OpenSSL 3.5.9 shows why no
+stronger promise is possible: once a record is encrypted, dropping it advances the sender's TLS
+sequence and the peer rejects the next `close_notify` with a record-layer failure, and OpenSSL
+offers no cancel or rewind. `README.md`, `AGENTS.md`, and the suite's scenario identifiers are
+updated with the interfaces they describe.
+
+Tagging `v0.4.0` on `main` follows the merge of this work; the tag is not part of the branch.
+
+The extraction items T0–T5 landed through v0.3.0.
 
 | id | item | depends on | profile |
 | --- | --- | --- | --- |
-| T0 | Buildable package: Lake manifest, flake, license, test decisions | — | Focused |
-| T1 | OpenSSL session bridge over memory BIOs, with ALPN | T0 | Assurance |
-| T2 | Runtime-free `Tls.Session` over the bridge | T0, T1 | Standard |
-| T3 | Pure close/eof policy: clean end, truncation, write admission | T0 | Assurance |
-| T4 | Conformance suite against independent peers | T2 | Standard |
-| T5 | Reference blocking pump over `Tls.Session` | T2, T3 | Focused |
+| R1 | Optional client identity for mTLS (#10) | — | Assurance |
+| R2 | Abandoned write, orderly close (#8) | — | Standard |
+| R3 | Release 0.4.0 | R1, R2 | Focused |
+
+R1 and R2 both edit the bridge, the session, the suite driver, the peer fixture, `AGENTS.md`, and
+`examples/blocking/BlockingPump.lean`. They are independent, so neither depends on the other; they
+land in that order.
 
 ## Consumer
 
 The HTTP client (`sc-http-lean`) consumes this package in both of its runtime adapters for
-`https`. That work is not an item of this roadmap; it begins after this package builds and is
-tagged.
+`https`. `sc-http-lean#60` is blocked on the client identity seam and pins the release tag that
+carries it. That work is not an item of this roadmap.
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "amendments": [
     {
       "revision": 2,
       "source": "#proposal",
-      "reason": "T0's outcome names the Lake manifest while its owned paths omitted lake-manifest.json, which the mandated lake build generates under the pinned toolchain.",
+      "reason": "R1's four appended Tls.Error constructors break the exhaustive match in examples/blocking/BlockingPump.lean; R1 updates that match as a required caller, and R2 later edits the same file for the close API.",
       "changes": [
         {
-          "item": "T0",
+          "item": "R1",
           "field": "ownedPaths",
-          "kind": "scope",
+          "kind": "ownership",
           "from": [
-            ".gitignore",
+            "Tls/Config.lean",
+            "Tls/Session.lean",
+            "c/openssl.c",
+            "Tls/Test/Main.lean",
+            "tests/suite/run.sh",
+            "tests/bridge/run.sh",
+            "fixtures/bridge/peer.c",
             "AGENTS.md",
-            "LICENSE",
-            "NOTICE",
-            "README.md",
-            "flake.nix",
-            "flake.lock",
-            "lakefile.lean",
-            "lean-toolchain",
-            "Tls.lean"
+            "README.md"
           ],
           "to": [
-            ".gitignore",
+            "Tls/Config.lean",
+            "Tls/Session.lean",
+            "c/openssl.c",
+            "Tls/Test/Main.lean",
+            "tests/suite/run.sh",
+            "tests/bridge/run.sh",
+            "fixtures/bridge/peer.c",
             "AGENTS.md",
-            "LICENSE",
-            "NOTICE",
             "README.md",
-            "flake.nix",
-            "flake.lock",
-            "lakefile.lean",
-            "lake-manifest.json",
-            "lean-toolchain",
-            "Tls.lean"
-          ]
+            "examples/blocking/BlockingPump.lean"
+          ],
+          "basis": "shared-surface"
         }
       ]
     },
     {
       "revision": 3,
-      "source": "#proposal",
-      "reason": "Each item needs a path for its own checks: T1 and T3 had none, and T4's tests/ and fixtures/ prefixes would overlap two items independent of it. T1 gains the bridge probe root and its own subtrees, T3 a policy-check subtree, and T4 the suite subtrees plus AGENTS.md, which records the consolidated commands.",
+      "source": "#user",
+      "reason": "A measured OpenSSL probe shows a record boundary is insufficient: dropping an encrypted-but-unsent record advances the sender's TLS sequence, so the later close_notify is rejected with bad record mac, and no cancel API exists. R2 narrows to an explicit abandon path that reports the abrupt close and documents the limit; the record-aligned takeOutput and sent-byte accounting are dropped.",
       "changes": [
         {
-          "item": "T1",
-          "field": "ownedPaths",
-          "kind": "ownership",
+          "item": "R2",
+          "field": "evidence",
+          "kind": "criterion",
           "from": [
-            "c"
+            "`S12-boundary`: with the peer not reading, a large write is abandoned at a record boundary, `acknowledgeOutput` reports the whole record sent, `shutdown` reports `queued`, and the peer then reads the client's `close_notify` and reports a clean end",
+            "`S12-partial`: the same write is abandoned mid-record, `shutdown` reports `refused`, and the peer reports a truncated stream, which is the affirmative control that the clean-close assertion is not vacuous",
+            "`S1`-`S11` and `C1`-`C8` unchanged; `examples/blocking` acknowledges each record it takes and still completes its exchange",
+            "the suite's strict peer asserts `received_shutdown=1` for `S12-boundary` and `received_shutdown=0` with no alert for `S12-partial`"
           ],
           "to": [
-            "c",
-            "Tls/Test/Main.lean",
-            "tests/bridge",
-            "fixtures/bridge"
-          ],
-          "basis": "boundary"
+            "`S12-abandon`: with encrypted output outstanding and the peer not reading, the caller calls `Session.abandon`; the following `shutdown` reports `refused` and queues no alert, and the strict peer observes a truncated stream with `received_shutdown=0`",
+            "`S10-close` unchanged: when every encrypted record was delivered, `shutdown` reports `queued` and the peer observes `close_notify`, the positive control that a clean close is still reported when it is real",
+            "`S1`-`S11` and `C1`-`C8` unchanged; `examples/blocking` builds and completes its exchange after repairing the pre-existing `shutdown` match",
+            "documentation states the measured limit: no OpenSSL cancel, and a skipped encrypted record makes a later `close_notify` unparseable"
+          ]
         },
         {
-          "item": "T3",
-          "field": "ownedPaths",
-          "kind": "ownership",
-          "from": [
-            "Tls/Policy.lean"
-          ],
-          "to": [
-            "Tls/Policy.lean",
-            "tests/policy"
-          ],
-          "basis": "boundary"
-        },
-        {
-          "item": "T4",
-          "field": "ownedPaths",
-          "kind": "ownership",
-          "from": [
-            "Tls/Test",
-            "tests",
-            "fixtures"
-          ],
-          "to": [
-            "Tls/Test",
-            "tests/suite",
-            "fixtures/suite",
-            "AGENTS.md"
-          ],
-          "basis": "boundary"
-        }
-      ]
-    },
-    {
-      "revision": 4,
-      "source": "#proposal",
-      "reason": "The default library target builds only the root module Tls, so a new module under Tls/ is invisible to lake build. T3 extends the library globs so the default target compiles every module; the lakefile is shared with the landed scaffold.",
-      "changes": [
-        {
-          "item": "T3",
-          "field": "ownedPaths",
-          "kind": "ownership",
-          "from": [
-            "Tls/Policy.lean",
-            "tests/policy"
-          ],
-          "to": [
-            "Tls/Policy.lean",
-            "tests/policy",
-            "lakefile.lean"
-          ],
-          "basis": "shared-surface"
+          "item": "R2",
+          "field": "outcome",
+          "kind": "criterion",
+          "from": "`takeOutput` hands out one whole TLS record at a time and a caller reports how many of that record's bytes the transport accepted. A caller whose deadline abandons an in-flight send can then close cleanly when the transport sits at a record boundary: `shutdown` queues `close_notify` and the peer observes an orderly end. When the abandoned send left a partial record, the session reports an abrupt close and the peer observes truncation; no path reports a clean close for an alert the peer cannot parse.",
+          "to": "A caller that abandons an in-flight send tells the session with `Session.abandon`; from then on `shutdown` reports `refused` and queues no alert, so the caller records an abrupt close instead of claiming one. A session whose encrypted output was all delivered still reports `queued`, and the peer observes `close_notify`. The session and its documentation state the measured limit: OpenSSL cannot cancel a send, and dropping an encrypted record breaks the TLS sequence so no later alert parses."
         }
       ]
     }
   ],
-  "collector": "dag/tls-extraction",
+  "collector": "dag/release-0.4.0",
   "base": "origin/main",
   "merge": "merge",
-  "delivery": "pr",
+  "delivery": "branch",
   "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build && lake exe tls-contract && lake env lean tests/policy/Check.lean'",
+  "interfaces": [
+    {
+      "id": "IDENTITY",
+      "name": "optional client certificate and key, with typed identity refusals",
+      "owner": "R1",
+      "surface": [
+        "Tls/Config.lean",
+        "Tls/Session.lean",
+        "c/openssl.c"
+      ]
+    },
+    {
+      "id": "RECORD-CLOSE",
+      "name": "the abandon path and the close outcome",
+      "owner": "R2",
+      "surface": [
+        "Tls/Session.lean",
+        "c/openssl.c"
+      ]
+    }
+  ],
+  "settlements": [],
   "items": [
     {
-      "id": "T0",
-      "title": "Buildable package",
-      "outcome": "A clean checkout builds with the pinned toolchain: Lake manifest, flake, license, and the repository's test decisions in AGENTS.md exist, the library target is empty, and the contract and blocking-pump executables are declared so later items add only their own sources.",
+      "id": "R1",
+      "title": "Optional client identity for mTLS",
+      "outcome": "A `Config` can carry a PEM client certificate and its matching private key; the bridge loads the pair into the session context and checks that it matches, so a peer that requires a client certificate completes the handshake and observes that identity, while a configuration without one keeps today's server-only behaviour. A failed certificate load, key load, or key check is a typed refusal naming the step, and a session reports whether an identity is configured.",
       "dependsOn": [],
       "ownedPaths": [
-        ".gitignore",
-        "AGENTS.md",
-        "LICENSE",
-        "NOTICE",
-        "README.md",
-        "flake.nix",
-        "flake.lock",
-        "lakefile.lean",
-        "lake-manifest.json",
-        "lean-toolchain",
-        "Tls.lean"
-      ],
-      "profile": "Focused",
-      "workflow": "build-first",
-      "evidence": [
-        "`nix develop -c lake build` from a clean checkout",
-        "`nix flake check`",
-        "the package's declared executables are listed by `lake exe` with no source yet"
-      ],
-      "commit": "scaffold: Lake package, flake, and test decisions"
-    },
-    {
-      "id": "T1",
-      "title": "OpenSSL session bridge",
-      "outcome": "One C bridge drives an OpenSSL client session over memory BIOs with no socket and no callback into Lean, configures ALPN and reports the negotiated protocol, refuses every unverifiable peer with a distinct error, and releases every allocation on every path.",
-      "dependsOn": [
-        "T0"
-      ],
-      "ownedPaths": [
-        "c",
+        "Tls/Config.lean",
+        "Tls/Session.lean",
+        "c/openssl.c",
         "Tls/Test/Main.lean",
-        "tests/bridge",
-        "fixtures/bridge"
+        "tests/suite/run.sh",
+        "tests/bridge/run.sh",
+        "fixtures/bridge/peer.c",
+        "AGENTS.md",
+        "README.md",
+        "examples/blocking/BlockingPump.lean"
       ],
+      "overlap": "serialize",
+      "order": 1,
+      "overlapNote": "The bridge, the session, the suite driver, the peer fixture, and AGENTS.md are shared with R2; R1 lands first.",
       "profile": "Assurance",
       "workflow": "build-first",
       "evidence": [
-        "fixture peer: a verified handshake succeeds; a self-signed peer reports the untrusted-CA refusal, which is the affirmative control that the check runs",
-        "name mismatch, TLS 1.0, and an unreadable CA file each fail before the handshake and name their check",
-        "ALPN: `h2` is selected when offered and reported; no overlap reports none",
-        "a truncated stream is refused by read; a peer close_notify is accepted",
-        "create/use/free cycle under a leak check"
+        "`S11-mtls`: a peer started with `--require-client-cert <ca>` completes the handshake for a session carrying the CA-issued client certificate and key, and its output names the observed client certificate subject; the same peer refuses a session with no identity with the typed identity error",
+        "`S11-key-check`: a certificate paired with a different private key is refused at setup with the typed key-check error, and the peer receives no handshake byte",
+        "`C1`-`C8` and `S1`-`S10` unchanged: server trust, ALPN, close, session, and write-order cases pass without modification",
+        "the memcheck bridge run over create, use, and free with an identity reports no definite or indirect leak"
       ],
-      "commit": "c: OpenSSL memory-BIO session bridge with ALPN"
+      "commit": "tls: carry an optional client certificate and key for mTLS"
     },
     {
-      "id": "T2",
-      "title": "Runtime-free session",
-      "outcome": "`Tls.Session` wraps the bridge in `IO` with `Except` outcomes: a caller drives handshake, feed, read, write, output, ALPN, and shutdown through one handle, and the built library's import closure contains no concurrency runtime.",
-      "dependsOn": [
-        "T0",
-        "T1"
-      ],
+      "id": "R2",
+      "title": "Abandoned write, honest close",
+      "outcome": "A caller that abandons an in-flight send tells the session with `Session.abandon`; from then on `shutdown` reports `refused` and queues no alert, so the caller records an abrupt close instead of claiming one. A session whose encrypted output was all delivered still reports `queued`, and the peer observes `close_notify`. The session and its documentation state the measured limit: OpenSSL cannot cancel a send, and dropping an encrypted record breaks the TLS sequence so no later alert parses.",
+      "dependsOn": [],
       "ownedPaths": [
         "Tls/Session.lean",
-        "Tls/Config.lean",
-        "Tls.lean"
-      ],
-      "profile": "Standard",
-      "workflow": "build-first",
-      "evidence": [
-        "import-closure check: no `LeanIn`, no `Std.Async` in the library's transitive imports",
-        "handshake, read, write, output, and shutdown exercised against the fixture peer",
-        "`Session.new` with an unreadable CA file fails before the handshake"
-      ],
-      "commit": "tls: runtime-free session over the bridge"
-    },
-    {
-      "id": "T3",
-      "title": "Close and eof policy",
-      "outcome": "A pure state machine decides what the end of a stream means: a peer close_notify produces a clean end, a transport end without one produces a truncation error, and a write is admitted only while the session is open.",
-      "dependsOn": [
-        "T0"
-      ],
-      "ownedPaths": [
-        "Tls/Policy.lean",
-        "tests/policy",
-        "lakefile.lean"
-      ],
-      "profile": "Assurance",
-      "workflow": "build-first",
-      "evidence": [
-        "executable transition checks over every event sequence up to length four",
-        "kernel-checked invariants: no clean end without close_notify, no write admitted after closing begins, terminal state is absorbing"
-      ],
-      "commit": "tls: close and eof policy"
-    },
-    {
-      "id": "T4",
-      "title": "Conformance suite",
-      "outcome": "`lake exe tls-contract` drives every TLS contract against independent local peers and exits non-zero on any mismatch; the cases are verified exchange, untrusted CA, name mismatch, ALPN selection, truncation, stall, clean close, and write ordering.",
-      "dependsOn": [
-        "T2"
-      ],
-      "ownedPaths": [
-        "Tls/Test",
-        "tests/suite",
-        "fixtures/suite",
+        "c/openssl.c",
+        "Tls/Test/Main.lean",
+        "tests/suite/run.sh",
+        "tests/bridge/run.sh",
+        "fixtures/bridge/peer.c",
+        "examples/blocking/BlockingPump.lean",
         "AGENTS.md"
       ],
+      "overlap": "serialize",
+      "order": 2,
+      "overlapNote": "The bridge, the session, the suite driver, the peer fixture, and AGENTS.md are shared with R1; R2 lands second.",
       "profile": "Standard",
       "workflow": "build-first",
       "evidence": [
-        "each mode run against an `openssl s_server` peer; the executable prints one line per mode and exits non-zero on any mismatch",
-        "each refusal case is paired with a passing exchange against the same peer configuration, so the peer is shown to work before its refusal is claimed"
+        "`S12-abandon`: with encrypted output outstanding and the peer not reading, the caller calls `Session.abandon`; the following `shutdown` reports `refused` and queues no alert, and the strict peer observes a truncated stream with `received_shutdown=0`",
+        "`S10-close` unchanged: when every encrypted record was delivered, `shutdown` reports `queued` and the peer observes `close_notify`, the positive control that a clean close is still reported when it is real",
+        "`S1`-`S11` and `C1`-`C8` unchanged; `examples/blocking` builds and completes its exchange after repairing the pre-existing `shutdown` match",
+        "documentation states the measured limit: no OpenSSL cancel, and a skipped encrypted record makes a later `close_notify` unparseable"
       ],
-      "commit": "tests: TLS conformance suite and independent peers"
+      "commit": "tls: report an abandoned write as an abrupt close"
     },
     {
-      "id": "T5",
-      "title": "Reference blocking pump",
-      "outcome": "`examples/blocking` performs a verified exchange over a plain `IO` socket using only `Tls.Session` and `Tls.Policy`, demonstrating that a runtime with no async monad can drive the package.",
+      "id": "R3",
+      "title": "Release 0.4.0",
+      "outcome": "At the collector tip the package declares version 0.4.0, the release commit changes only the package manifest, and the full gate is green on that commit, so an annotated tag on the merged `main` publishes exactly the tree the gate covered.",
       "dependsOn": [
-        "T2",
-        "T3"
+        "R1",
+        "R2"
+      ],
+      "consumes": [
+        "IDENTITY",
+        "RECORD-CLOSE"
       ],
       "ownedPaths": [
-        "examples/blocking/"
+        "lakefile.lean"
       ],
       "profile": "Focused",
       "workflow": "build-first",
       "evidence": [
-        "the example completes an exchange against the suite's peer",
-        "the example's module closure contains no `Std.Async` and no `LeanIn` import"
+        "`nix develop \"path:$PWD\" -c bash -c 'lake build && lake exe tls-contract && lake env lean tests/policy/Check.lean'` is green on the release commit",
+        "the release commit changes only `lakefile.lean`, and the manifest reports `0.4.0`",
+        "`git log --oneline` shows `release: 0.4.0` as the only commit past the last merged item"
       ],
-      "commit": "examples: blocking pump over a TLS session"
+      "commit": "release: 0.4.0"
     }
   ]
 }

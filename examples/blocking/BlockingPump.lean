@@ -127,6 +127,10 @@ private def describeError : Tls.Error → String
   | .allocation => "allocation"
   | .setup => "setup"
   | .handshake => "handshake"
+  | .clientCertificate => "clientCertificate"
+  | .clientKey => "clientKey"
+  | .clientKeyCheck => "clientKeyCheck"
+  | .clientIdentityRequired => "clientIdentityRequired"
 
 /-- The name of a policy state, for a diagnostic. -/
 private def describeState : Tls.Policy.State → String
@@ -390,8 +394,7 @@ private def echoExchange (session : Tls.Session) (stdin stdout : IO.FS.Stream)
           fail s!"the echo differs: {echoed.plaintext.size} bytes, request is {request.size} bytes"
         else
           match ← Tls.Session.shutdown session with
-          | .error error => fail s!"the close was refused with {describeError error}"
-          | .ok _ =>
+          | .queued =>
             let closingPolicy := Tls.Policy.step echoed.policy .closeStart
             drainOutput session stdout pumpFuel
             let afterClose ← readLoop session stdin stdout false closingPolicy .empty none pumpFuel
@@ -409,6 +412,12 @@ private def echoExchange (session : Tls.Session) (stdin stdout : IO.FS.Stream)
             | .refused message => fail message
             | .stalled message => fail message
             | .target => fail "the read reached the echo target again after the close began"
+          | .wantRead =>
+            fail "the close queued no alert: shutdown reported wantRead"
+          | .wantWrite =>
+            fail "the close queued no alert: shutdown reported wantWrite"
+          | .refused =>
+            fail "the close queued no alert: shutdown reported refused"
       | .eof =>
         let state := describeState echoed.policy
         fail s!"the stream ended with policy {state} after {echoed.plaintext.size} of {request.size} bytes"

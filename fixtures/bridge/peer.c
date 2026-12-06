@@ -9,18 +9,30 @@
   Modes:
     echo           return every plaintext byte to the client, then answer the client's close_notify with this
                    side's own close_notify through SSL_shutdown
+    echo-report    echo like `echo`, then report how this one connection ended on a single standard-output
+                   line: `peer: stream=<closed|truncated|timeout|write-error|record-error> received_shutdown=<0|1>`,
+                   where `truncated` is a measured unexpected EOF without the client's close_notify, `timeout`
+                   is a read that hit this peer's own receive timeout, `record-error` is any other failed
+                   read, and `received_shutdown` is 1 only when the client's close_notify was received
     close-notify   send one plaintext message, then a close_notify through SSL_shutdown
     truncate       send one plaintext message, then end the TCP stream without a close_notify
+    report-subject after a successful handshake, send the RFC 2253 subject of the client certificate this
+                   peer actually observed, line-prefixed `client-subject=`, then send a close_notify
+    count-bytes    do no TLS at all: accept two connections, read each one's raw bytes until the client ends
+                   its write side, and answer that same connection with `connection=<n> bytes=<count>`
 
   Arguments:
     --port <n>         port to bind, 0 for an ephemeral one
     --cert <path>      PEM certificate chain
     --key <path>       PEM private key
     --alpn <protocol>  select this protocol when the client offers it, otherwise acknowledge nothing
-    --mode <mode>      echo (default), close-notify, truncate
+    --mode <mode>      echo (default), echo-report, close-notify, truncate, report-subject, count-bytes
     --plaintext <text> message the close-notify and truncate modes send
     --min-proto <ver>  minimum protocol: tls1.0, tls1.2, or tls1.3
     --max-proto <ver>  maximum protocol: tls1.0, tls1.2, or tls1.3
+    --require-client-cert <ca>
+                       require a client certificate issued by this PEM authority; a client that presents none
+                       is refused by the handshake rather than served
 
   `--alpn` answers the client's ALPN extension with the client's selection callback semantics: it selects
   only from the client's list and acknowledges nothing when it finds no match.
@@ -34,6 +46,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +67,7 @@ typedef struct {
   const char *alpn;
   const char *mode;
   const char *plaintext;
+  const char *require_client_cert;
   int min_version;
   int max_version;
   int have_min;
@@ -115,12 +129,16 @@ static int parse_options(int argc, char **argv, peer_options *options) {
     } else if (strcmp(flag, "--alpn") == 0) {
       options->alpn = value;
     } else if (strcmp(flag, "--mode") == 0) {
-      if (strcmp(value, "echo") != 0 && strcmp(value, "close-notify") != 0 &&
-          strcmp(value, "truncate") != 0) {
+      if (strcmp(value, "echo") != 0 && strcmp(value, "echo-report") != 0 &&
+          strcmp(value, "close-notify") != 0 &&
+          strcmp(value, "truncate") != 0 && strcmp(value, "report-subject") != 0 &&
+          strcmp(value, "count-bytes") != 0) {
         fprintf(stderr, "peer: unknown mode %s\n", value);
         return 0;
       }
       options->mode = value;
+    } else if (strcmp(flag, "--require-client-cert") == 0) {
+      options->require_client_cert = value;
     } else if (strcmp(flag, "--plaintext") == 0) {
       options->plaintext = value;
     } else if (strcmp(flag, "--min-proto") == 0) {
@@ -205,6 +223,81 @@ static void serve_echo(SSL *ssl) {
   }
 }
 
+/* Drain the error queue below a failed read, recording the facts the classification needs. OpenSSL's queue is
+   per-thread and holds only the errors of the failed call, so it is drained to the end. */
+typedef struct {
+  int empty;
+  int unexpected_eof;
+} peer_read_facts;
+
+static peer_read_facts peer_read_error_facts(void) {
+  peer_read_facts facts = {1, 0};
+  for (unsigned long error = ERR_get_error(); error != 0; error = ERR_get_error()) {
+    int reason = ERR_GET_REASON(error);
+    facts.empty = 0;
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+    if (reason == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
+      facts.unexpected_eof = 1;
+    }
+#endif
+  }
+  return facts;
+}
+
+/* Echo like `serve_echo`, then report on standard output how this connection ended, as one structured line:
+   `peer: stream=<outcome> received_shutdown=<0|1>`. The ending read is classified the way the bridge
+   classifies its own: an end is `closed` only when the client proved it with a close_notify, and only a
+   measured unexpected EOF is `truncated`, whether OpenSSL names it in the error queue with
+   `SSL_R_UNEXPECTED_EOF_WHILE_READING` or reports the stream end as a zero-length `SSL_ERROR_SYSCALL` with
+   no error text and no errno. A raised syscall or TLS error with any other evidence stays `record-error`
+   rather than becoming a truncation. A read that hit this peer's own receive timeout is `timeout`, so a
+   client that merely went quiet is never reported as a truncation; `write-error` is a peer-side failed echo;
+   every other error is the fail-closed `record-error` rather than a truncation. `received_shutdown` is
+   computed from OpenSSL's own shutdown flags after answering a received close_notify. */
+static void serve_echo_report(SSL *ssl) {
+  const char *stream = "record-error";
+  unsigned char buffer[16384];
+  for (;;) {
+    errno = 0;
+    int count = SSL_read(ssl, buffer, (int)sizeof buffer);
+    int saved_errno = errno;
+    if (count <= 0) {
+      int error = SSL_get_error(ssl, count);
+      int received_shutdown = (SSL_get_shutdown(ssl) & SSL_RECEIVED_SHUTDOWN) != 0;
+      peer_read_facts facts = peer_read_error_facts();
+      if (received_shutdown && (error == SSL_ERROR_ZERO_RETURN || error == SSL_ERROR_SYSCALL)) {
+        stream = "closed";
+        if (SSL_shutdown(ssl) < 0) {
+          report_openssl("shutdown");
+        }
+      } else if (error == SSL_ERROR_SYSCALL && (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK)) {
+        stream = "timeout";
+      } else if (facts.unexpected_eof ||
+                 (error == SSL_ERROR_SYSCALL && count == 0 && saved_errno == 0 && facts.empty)) {
+        stream = "truncated";
+      }
+      ERR_clear_error();
+      break;
+    }
+    int offset = 0;
+    while (offset < count) {
+      int written = SSL_write(ssl, buffer + offset, count - offset);
+      if (written <= 0) {
+        ERR_clear_error();
+        stream = "write-error";
+        break;
+      }
+      offset += written;
+    }
+    if (offset < count) {
+      break;
+    }
+  }
+  printf("peer: stream=%s received_shutdown=%d\n", stream,
+         (SSL_get_shutdown(ssl) & SSL_RECEIVED_SHUTDOWN) != 0 ? 1 : 0);
+  fflush(stdout);
+}
+
 /* Send one plaintext message, then a close_notify, then consume the client's close_notify if it sends one. */
 static void serve_close_notify(SSL *ssl, const char *text) {
   size_t length = strlen(text);
@@ -234,7 +327,118 @@ static void serve_truncate(SSL *ssl, int connection, const char *text) {
   }
 }
 
+/* Report the RFC 2253 subject of the client certificate the handshake actually verified, as one structured
+   `client-subject=<subject>` line over the established session, then close the session cleanly. The client
+   reads this line through its own TLS session, so no separate file or poll is involved. */
+static void serve_report_subject(SSL *ssl) {
+  X509 *peer = SSL_get1_peer_certificate(ssl);
+  if (peer == NULL) {
+    fprintf(stderr, "peer: no client certificate was present to report\n");
+    ERR_clear_error();
+    return;
+  }
+  X509_NAME *name = X509_get_subject_name(peer);
+  BIO *memory = BIO_new(BIO_s_mem());
+  if (name == NULL || memory == NULL) {
+    report_openssl("client subject");
+    BIO_free(memory);
+    X509_free(peer);
+    return;
+  }
+  if (X509_NAME_print_ex(memory, name, 0, XN_FLAG_RFC2253) < 0) {
+    report_openssl("client subject");
+    BIO_free(memory);
+    X509_free(peer);
+    return;
+  }
+  char *data = NULL;
+  long length = BIO_get_mem_data(memory, &data);
+  if (length > 0) {
+    char line[1024];
+    int written = snprintf(line, sizeof line, "client-subject=%.*s\n", (int)length, data);
+    if (written <= 0 || written >= (int)sizeof line) {
+      fprintf(stderr, "peer: the observed client subject did not fit the report line\n");
+    } else if (SSL_write(ssl, line, written) <= 0) {
+      report_openssl("report write");
+    }
+  }
+  BIO_free(memory);
+  X509_free(peer);
+  if (SSL_shutdown(ssl) < 0) {
+    report_openssl("shutdown");
+  }
+}
+
+/* Send one complete raw line over a connection, without SIGPIPE if the client has already ended its side. */
+static int send_all(int connection, const char *data, size_t length) {
+  size_t offset = 0;
+  while (offset < length) {
+    ssize_t sent = send(connection, data + offset, length - offset, MSG_NOSIGNAL);
+    if (sent < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return 0;
+    }
+    offset += (size_t)sent;
+  }
+  return 1;
+}
+
+/* The byte-count detector: accept two connections in order, read each one's raw bytes until the client ends
+   its write side, and answer that same connection with its own labelled count. No TLS is involved, so the
+   count is the exact number of bytes the client put on the wire for that connection. */
+static int serve_count_bytes(int listen_fd) {
+  for (int connection_index = 1; connection_index <= 2; connection_index++) {
+    struct pollfd ready = {.fd = listen_fd, .events = POLLIN, .revents = 0};
+    int polled = poll(&ready, 1, PEER_ACCEPT_TIMEOUT_MS);
+    if (polled <= 0) {
+      fprintf(stderr, "peer: no client connected for connection %d\n", connection_index);
+      return 0;
+    }
+    int connection = accept(listen_fd, NULL, NULL);
+    if (connection < 0) {
+      fprintf(stderr, "peer: accept failed for connection %d: %s\n", connection_index, strerror(errno));
+      return 3;
+    }
+    set_socket_timeout(connection);
+
+    unsigned long long total = 0;
+    unsigned char buffer[4096];
+    for (;;) {
+      ssize_t gotten = recv(connection, buffer, sizeof buffer, 0);
+      if (gotten > 0) {
+        total += (unsigned long long)gotten;
+        continue;
+      }
+      if (gotten == 0) {
+        break;
+      }
+      if (errno == EINTR) {
+        continue;
+      }
+      fprintf(stderr, "peer: receive failed for connection %d: %s\n", connection_index, strerror(errno));
+      close(connection);
+      return 4;
+    }
+
+    char line[128];
+    int length = snprintf(line, sizeof line, "connection=%d bytes=%llu\n", connection_index, total);
+    if (length <= 0 || length >= (int)sizeof line) {
+      fprintf(stderr, "peer: the byte-count report did not fit its line\n");
+    } else if (!send_all(connection, line, (size_t)length)) {
+      fprintf(stderr, "peer: could not report connection %d: %s\n", connection_index, strerror(errno));
+    }
+    shutdown(connection, SHUT_WR);
+    close(connection);
+  }
+  return 0;
+}
+
 int main(int argc, char **argv) {
+  /* A client that ends its transport while this peer still has a record to write must surface that as a
+     failed write the mode can report, not as a SIGPIPE that kills the process before its report line. */
+  signal(SIGPIPE, SIG_IGN);
   peer_options options;
   if (!parse_options(argc, argv, &options)) {
     return 2;
@@ -287,6 +491,12 @@ int main(int argc, char **argv) {
   }
   printf("peer: listening %s:%u\n", host, (unsigned)ntohs(address.sin_port));
   fflush(stdout);
+
+  if (strcmp(options.mode, "count-bytes") == 0) {
+    int counted = serve_count_bytes(listen_fd);
+    close(listen_fd);
+    return counted;
+  }
 
   struct pollfd ready = {.fd = listen_fd, .events = POLLIN, .revents = 0};
   int polled = poll(&ready, 1, PEER_ACCEPT_TIMEOUT_MS);
@@ -348,6 +558,15 @@ int main(int argc, char **argv) {
   if (options.alpn != NULL) {
     SSL_CTX_set_alpn_select_cb(context, select_alpn, (void *)options.alpn);
   }
+  if (options.require_client_cert != NULL) {
+    if (SSL_CTX_load_verify_locations(context, options.require_client_cert, NULL) != 1) {
+      report_openssl("client certificate authority");
+      SSL_CTX_free(context);
+      close(connection);
+      return 4;
+    }
+    SSL_CTX_set_verify(context, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+  }
 
   SSL *ssl = SSL_new(context);
   if (ssl == NULL) {
@@ -377,8 +596,12 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  if (strcmp(options.mode, "echo") == 0) {
+  if (strcmp(options.mode, "report-subject") == 0) {
+    serve_report_subject(ssl);
+  } else if (strcmp(options.mode, "echo") == 0) {
     serve_echo(ssl);
+  } else if (strcmp(options.mode, "echo-report") == 0) {
+    serve_echo_report(ssl);
   } else if (strcmp(options.mode, "close-notify") == 0) {
     serve_close_notify(ssl, options.plaintext);
   } else {
