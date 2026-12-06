@@ -115,8 +115,9 @@ The extraction items T0–T5 landed through v0.3.0.
 | R2 | Abandoned write, orderly close (#8) | — | Standard |
 | R3 | Release 0.4.0 | R1, R2 | Focused |
 
-R1 and R2 both edit the bridge, the session, the suite driver, the peer fixture, and `AGENTS.md`.
-They are independent, so neither depends on the other; they land in that order.
+R1 and R2 both edit the bridge, the session, the suite driver, the peer fixture, `AGENTS.md`, and
+`examples/blocking/BlockingPump.lean`. They are independent, so neither depends on the other; they
+land in that order.
 
 ## Consumer
 
@@ -127,6 +128,44 @@ carries it. That work is not an item of this roadmap.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "R1's four appended Tls.Error constructors break the exhaustive match in examples/blocking/BlockingPump.lean; R1 updates that match as a required caller, and R2 later edits the same file for the close API.",
+      "changes": [
+        {
+          "item": "R1",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "Tls/Config.lean",
+            "Tls/Session.lean",
+            "c/openssl.c",
+            "Tls/Test/Main.lean",
+            "tests/suite/run.sh",
+            "tests/bridge/run.sh",
+            "fixtures/bridge/peer.c",
+            "AGENTS.md",
+            "README.md"
+          ],
+          "to": [
+            "Tls/Config.lean",
+            "Tls/Session.lean",
+            "c/openssl.c",
+            "Tls/Test/Main.lean",
+            "tests/suite/run.sh",
+            "tests/bridge/run.sh",
+            "fixtures/bridge/peer.c",
+            "AGENTS.md",
+            "README.md",
+            "examples/blocking/BlockingPump.lean"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    }
+  ],
   "collector": "dag/release-0.4.0",
   "base": "origin/main",
   "merge": "merge",
@@ -170,7 +209,8 @@ carries it. That work is not an item of this roadmap.
         "tests/bridge/run.sh",
         "fixtures/bridge/peer.c",
         "AGENTS.md",
-        "README.md"
+        "README.md",
+        "examples/blocking/BlockingPump.lean"
       ],
       "overlap": "serialize",
       "order": 1,
