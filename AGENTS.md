@@ -20,7 +20,7 @@
   - `nix develop "path:$PWD" -c lake exe tls-contract` — S1. A bare invocation runs `tests/suite/run.sh` and
     exits with its status.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh` — S1, the full suite from the shell. It runs S6, S7,
-    S9, S10, and C5 directly and then the unchanged bridge driver as its own group.
+    S9, S10, S11, S12, and C5 directly and then the unchanged bridge driver as its own group.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S9-session` — S9 only: sets up the loopback
     echo peer and runs the single public-session case. An unknown filtered case name exits 2.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S10-close` — S10-close only: sets up the
@@ -31,6 +31,10 @@
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S11-identity-status` — `hasIdentity` is false without the pair and true with it.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S11-key-check` — a mismatched key is refused as `.clientKeyCheck` before peer bytes; receive-timeout, genuine-EOF, and EINTR controls run with it.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S11-mtls` — a strict TLS 1.3 peer observes the configured subject; missing identity becomes `.clientIdentityRequired` on the first terminal read after WANT servicing; TLS 1.2 reports `.handshake`.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S12-abandon` — S12-abandon only: sets up the
+    loopback reporting echo peer, writes a short payload and abandons it with the queued ciphertext neither
+    taken nor sent, checks the abandoned output/write/shutdown surface, and requires the peer's one structured
+    ending line to be `peer: stream=truncated received_shutdown=0`.
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh` — C1–C8, the bridge contracts and their same-run
     positive controls.
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh --valgrind` — the bridge run under memcheck plus the
@@ -65,6 +69,10 @@
 - `S11-identity-status` — `hasIdentity` reports false without a pair and true with a pair.
 - `S11-key-check` — a mismatched pair returns `.clientKeyCheck` before any peer handshake byte; the receive-timeout control requires peer status 4, while genuine EOF and EINTR remain distinct.
 - `S11-mtls` — a strict TLS 1.3 peer observes the configured certificate subject; without identity, `.clientIdentityRequired` is returned on the first terminal read after any WANT results. A TLS 1.2 missing-identity handshake reports `.handshake`.
+- `S12-abandon` — a session that accepted a short payload is abandoned with its queued ciphertext never
+  taken or sent: `takeOutput` reports no output, a later `write` fails with an `IO.Error` naming
+  `Tls.Session.write` and the abandonment, `shutdown` reports `refused` and queues no alert, and the
+  reporting strict peer ends with the one structured line `peer: stream=truncated received_shutdown=0`.
 - `FC1` — not shipped: C5 preflight and trust-anchor path classification.
 - `FC2` — not shipped: Valgrind missing, malformed, duplicate, and valid count controls.
 - `FC3` — not shipped: successful-child stderr suppression.
@@ -83,6 +91,10 @@
   means a `close_notify` is in `takeOutput`; a want means the alert was not queued, and `refused`
   means the session produced none, so the close is abrupt. A want is never folded into a claimed
   close.
+- `Tls.Session.abandon` is terminal for the send and queues no alert. OpenSSL offers no cancel for an
+  in-flight send: dropping an encrypted record advances the TLS sequence and makes a later
+  `close_notify` unparseable, so a clean close requires every encrypted record delivered. After
+  `Session.abandon`, the caller still calls `Session.free`, the sole and idempotent native release.
 - The library target's import closure contains no `LeanIn` and no `Std.Async`. The suite carrier
   `Tls/Test/Main.lean` is outside that target and imports `Std.Async.TCP` and `Std.Async.Timer`
   only to move bytes to the peer; its peer exchange is behavioral evidence for the session's
