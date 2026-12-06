@@ -58,7 +58,7 @@ if [ "$filter_set" -eq 1 ]; then
   case $filter in
   C5 | S6-stall | S7-write-order | S9-session | S10-close | S10-refused | \
     S11-incomplete-pair | S11-cert-load | S11-key-load | S11-identity-status | \
-    S11-key-check | S11-mtls) ;;
+    S11-key-check | S11-mtls | S12-abandon) ;;
   *)
     printf 'suite: unknown case %s\n' "$filter" >&2
     exit 2
@@ -503,6 +503,69 @@ record_control() {
   case_failed=$((case_failed + 1))
 }
 
+# Wait for the case's one reporting peer to finish after the client's transport ended, then assert the single
+# structured line it wrote for that same connection. Both fields are parsed from that line and compared with
+# the expected ending; a report that is missing, duplicated, unparsable, or carries another value fails the
+# case. The wait is bounded by the peer's own receive timeout plus a margin, so a peer that never ends is a
+# harness error instead of an unbounded wait. The observation contributes its own case result.
+record_peer_report() {
+  local name=$1
+  local expected_stream=$2
+  local expected_shutdown=$3
+  cases=$((cases + 1))
+
+  local pid=${peer_pid:-}
+  if [ -z "$pid" ]; then
+    harness_problem "$name: no peer is running to report"
+    return
+  fi
+  local waited=0
+  while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 200 ]; do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    harness_problem "$name: the reporting peer did not finish within 20s of the client's transport ending"
+    return
+  fi
+  local status=0
+  peer_pid=""
+  wait "$pid" || status=$?
+  if [ "$status" -ne 0 ]; then
+    harness_problem "$name: the reporting peer exited $status"
+    return
+  fi
+
+  local line_count=0 report="" line
+  while IFS= read -r line; do
+    case $line in
+    "peer: listening "*) continue ;;
+    esac
+    report=$line
+    line_count=$((line_count + 1))
+  done <"$peer_stdout"
+  if [ "$line_count" -ne 1 ]; then
+    printf '%s FAIL: the peer wrote %d ending report line(s) for its connection, expected exactly one\n' \
+      "$name" "$line_count"
+    case_failed=$((case_failed + 1))
+    return
+  fi
+
+  local rest=${report#"peer: "}
+  local stream_field="" shutdown_field="" extra=""
+  read -r stream_field shutdown_field extra <<<"$rest"
+  if [ "$stream_field" != "stream=$expected_stream" ] ||
+    [ "$shutdown_field" != "received_shutdown=$expected_shutdown" ] ||
+    [ -n "$extra" ]; then
+    printf '%s FAIL: the peer reported "%s"; expected "stream=%s received_shutdown=%s" on one line\n' \
+      "$name" "$report" "$expected_stream" "$expected_shutdown"
+    case_failed=$((case_failed + 1))
+    return
+  fi
+  printf '%s peer ok\n' "$name"
+  case_passed=$((case_passed + 1))
+}
+
 # Start a count-bytes peer for the raw detector controls and publish its port in `control_port`. An optional
 # preload is applied to the peer process's environment only, never to this suite; `marker` is the path that
 # shim records its injected call in.
@@ -622,6 +685,17 @@ if [ "$filter_set" -eq 0 ] || [ "$filter" = S10-close ]; then
 fi
 if [ "$filter_set" -eq 0 ] || [ "$filter" = S10-refused ]; then
   invoke_case S10-refused --ca "$ca_cert"
+fi
+
+# S12: a session that accepted a short payload is abandoned with the ciphertext that write queued never taken
+# or sent. The public invocation asserts the abandoned surface; the reporting peer's own single line asserts
+# how that one connection ended, after the client has ended its transport.
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S12-abandon ]; then
+  if start_peer S12-abandon "$server_cert" "$server_key" --mode echo-report; then
+    invoke_case S12-abandon --ca "$ca_cert" --peer-port "$peer_port"
+    record_peer_report S12-abandon truncated 0
+  fi
+  stop_peer
 fi
 
 # S11: the optional client identity. The setup, loading, and status cases need no peer; the key-check case

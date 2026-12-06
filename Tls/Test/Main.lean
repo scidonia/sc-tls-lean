@@ -67,6 +67,9 @@
                   alert is unfed, and the first terminal read after the wants are serviced is
                   `clientIdentityRequired`, while the valid-identity control does not; a TLS 1.2 strict peer
                   refuses the no-identity handshake as `handshake`
+    S12-abandon   a session that accepted a short payload is abandoned with its queued ciphertext never sent:
+                  no output remains, a later write fails naming `Tls.Session.write` and the abandonment,
+                  `shutdown` reports `refused`, and the peer sees a truncated read with no received shutdown
 
   Each peer-specific refusal is paired with an affirmative control that differs from it in exactly one input,
   inside the same driver run: `C2-trusted` for `C2` (only client trust changes), `C3-name-match` for `C3` (only
@@ -1158,6 +1161,54 @@ private def caseS10Refused (options : Options) : IO CaseResult := do
   finally
     Tls.Session.free session
 
+/-- S12-abandon: the caller hands a short payload to the session and abandons it without ever taking or sending
+    the ciphertext the write queued. `takeOutput` then reports nothing, a later write fails with an `IO.Error`
+    naming `Tls.Session.write` and the abandonment, and `shutdown` reports `refused` with no output queued. The
+    caller then ends the transport, so the reporting echo peer sees a truncated read with no received shutdown
+    for that one connection. -/
+private def caseS12Abandon (options : Options) : IO CaseResult := do
+  withPeer options fun peer => do
+    let session ← match ← openSession options #[] with
+      | .ok session => pure session
+      | .error message => return .fail message
+    try
+      match ← pumpSessionHandshake session peer false pumpFuel with
+      | .refused error => return .fail s!"the handshake was refused with {describeSessionError error}"
+      | .stuck reason => return .fail reason
+      | .complete => do
+          let payload := orderedPayload.extract 0 32
+          match ← Tls.Session.write session payload 0 with
+          | .error error => return .fail s!"the write was refused with {describeSessionError error}"
+          | .ok .wantRead => return .fail "the write wanted input; no at-rest write was observed"
+          | .ok .wantWrite => return .fail "the write wanted output; no at-rest write was observed"
+          | .ok (.written count) => do
+              if count.toNat != payload.size then
+                return .fail s!"the write accepted {count.toNat} of {payload.size} bytes"
+              Tls.Session.abandon session
+              let queued ← Tls.Session.takeOutput session
+              if !queued.isEmpty then
+                return .fail s!"an abandoned session queued {queued.size} bytes of output"
+              let abandonedWrite ← try
+                  let _ ← Tls.Session.write session payload 0
+                  pure false
+                catch error =>
+                  let message := IO.Error.toString error
+                  pure (message.contains "Tls.Session.write" && message.contains "abandoned")
+              if !abandonedWrite then
+                return .fail
+                  "a write on an abandoned session did not fail with an IO.Error naming Tls.Session.write and the abandonment"
+              match ← Tls.Session.shutdown session with
+              | .refused => do
+                  let remaining ← Tls.Session.takeOutput session
+                  if !remaining.isEmpty then
+                    return .fail s!"a refused shutdown after abandonment queued {remaining.size} bytes"
+                  peer.shutdown
+                  return .pass
+              | outcome =>
+                  return .fail s!"the shutdown reported {describeSessionShutdown outcome}, expected refused after abandonment"
+    finally
+      Tls.Session.free session
+
 /-! ## Client identity cases
 
 These cases drive `Tls.Session`, the public handle, and configure the identity pair in the `Tls.Config` each call
@@ -1676,6 +1727,8 @@ private def runCase (options : Options) : IO CaseResult := do
     caseS10Close options
   else if options.caseName == "S10-refused" then
     caseS10Refused options
+  else if options.caseName == "S12-abandon" then
+    caseS12Abandon options
   else if options.caseName == "S11-incomplete-pair" then
     caseS11IncompletePair options
   else if options.caseName == "S11-cert-load" then

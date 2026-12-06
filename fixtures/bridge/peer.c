@@ -9,6 +9,11 @@
   Modes:
     echo           return every plaintext byte to the client, then answer the client's close_notify with this
                    side's own close_notify through SSL_shutdown
+    echo-report    echo like `echo`, then report how this one connection ended on a single standard-output
+                   line: `peer: stream=<closed|truncated|timeout|write-error|record-error> received_shutdown=<0|1>`,
+                   where `truncated` is a measured unexpected EOF without the client's close_notify, `timeout`
+                   is a read that hit this peer's own receive timeout, `record-error` is any other failed
+                   read, and `received_shutdown` is 1 only when the client's close_notify was received
     close-notify   send one plaintext message, then a close_notify through SSL_shutdown
     truncate       send one plaintext message, then end the TCP stream without a close_notify
     report-subject after a successful handshake, send the RFC 2253 subject of the client certificate this
@@ -21,7 +26,7 @@
     --cert <path>      PEM certificate chain
     --key <path>       PEM private key
     --alpn <protocol>  select this protocol when the client offers it, otherwise acknowledge nothing
-    --mode <mode>      echo (default), close-notify, truncate, report-subject, count-bytes
+    --mode <mode>      echo (default), echo-report, close-notify, truncate, report-subject, count-bytes
     --plaintext <text> message the close-notify and truncate modes send
     --min-proto <ver>  minimum protocol: tls1.0, tls1.2, or tls1.3
     --max-proto <ver>  maximum protocol: tls1.0, tls1.2, or tls1.3
@@ -41,6 +46,7 @@
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -123,7 +129,8 @@ static int parse_options(int argc, char **argv, peer_options *options) {
     } else if (strcmp(flag, "--alpn") == 0) {
       options->alpn = value;
     } else if (strcmp(flag, "--mode") == 0) {
-      if (strcmp(value, "echo") != 0 && strcmp(value, "close-notify") != 0 &&
+      if (strcmp(value, "echo") != 0 && strcmp(value, "echo-report") != 0 &&
+          strcmp(value, "close-notify") != 0 &&
           strcmp(value, "truncate") != 0 && strcmp(value, "report-subject") != 0 &&
           strcmp(value, "count-bytes") != 0) {
         fprintf(stderr, "peer: unknown mode %s\n", value);
@@ -214,6 +221,81 @@ static void serve_echo(SSL *ssl) {
       offset += written;
     }
   }
+}
+
+/* Drain the error queue below a failed read, recording the facts the classification needs. OpenSSL's queue is
+   per-thread and holds only the errors of the failed call, so it is drained to the end. */
+typedef struct {
+  int empty;
+  int unexpected_eof;
+} peer_read_facts;
+
+static peer_read_facts peer_read_error_facts(void) {
+  peer_read_facts facts = {1, 0};
+  for (unsigned long error = ERR_get_error(); error != 0; error = ERR_get_error()) {
+    int reason = ERR_GET_REASON(error);
+    facts.empty = 0;
+#ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
+    if (reason == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
+      facts.unexpected_eof = 1;
+    }
+#endif
+  }
+  return facts;
+}
+
+/* Echo like `serve_echo`, then report on standard output how this connection ended, as one structured line:
+   `peer: stream=<outcome> received_shutdown=<0|1>`. The ending read is classified the way the bridge
+   classifies its own: an end is `closed` only when the client proved it with a close_notify, and only a
+   measured unexpected EOF is `truncated`, whether OpenSSL names it in the error queue with
+   `SSL_R_UNEXPECTED_EOF_WHILE_READING` or reports the stream end as a zero-length `SSL_ERROR_SYSCALL` with
+   no error text and no errno. A raised syscall or TLS error with any other evidence stays `record-error`
+   rather than becoming a truncation. A read that hit this peer's own receive timeout is `timeout`, so a
+   client that merely went quiet is never reported as a truncation; `write-error` is a peer-side failed echo;
+   every other error is the fail-closed `record-error` rather than a truncation. `received_shutdown` is
+   computed from OpenSSL's own shutdown flags after answering a received close_notify. */
+static void serve_echo_report(SSL *ssl) {
+  const char *stream = "record-error";
+  unsigned char buffer[16384];
+  for (;;) {
+    errno = 0;
+    int count = SSL_read(ssl, buffer, (int)sizeof buffer);
+    int saved_errno = errno;
+    if (count <= 0) {
+      int error = SSL_get_error(ssl, count);
+      int received_shutdown = (SSL_get_shutdown(ssl) & SSL_RECEIVED_SHUTDOWN) != 0;
+      peer_read_facts facts = peer_read_error_facts();
+      if (received_shutdown && (error == SSL_ERROR_ZERO_RETURN || error == SSL_ERROR_SYSCALL)) {
+        stream = "closed";
+        if (SSL_shutdown(ssl) < 0) {
+          report_openssl("shutdown");
+        }
+      } else if (error == SSL_ERROR_SYSCALL && (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK)) {
+        stream = "timeout";
+      } else if (facts.unexpected_eof ||
+                 (error == SSL_ERROR_SYSCALL && count == 0 && saved_errno == 0 && facts.empty)) {
+        stream = "truncated";
+      }
+      ERR_clear_error();
+      break;
+    }
+    int offset = 0;
+    while (offset < count) {
+      int written = SSL_write(ssl, buffer + offset, count - offset);
+      if (written <= 0) {
+        ERR_clear_error();
+        stream = "write-error";
+        break;
+      }
+      offset += written;
+    }
+    if (offset < count) {
+      break;
+    }
+  }
+  printf("peer: stream=%s received_shutdown=%d\n", stream,
+         (SSL_get_shutdown(ssl) & SSL_RECEIVED_SHUTDOWN) != 0 ? 1 : 0);
+  fflush(stdout);
 }
 
 /* Send one plaintext message, then a close_notify, then consume the client's close_notify if it sends one. */
@@ -354,6 +436,9 @@ static int serve_count_bytes(int listen_fd) {
 }
 
 int main(int argc, char **argv) {
+  /* A client that ends its transport while this peer still has a record to write must surface that as a
+     failed write the mode can report, not as a SIGPIPE that kills the process before its report line. */
+  signal(SIGPIPE, SIG_IGN);
   peer_options options;
   if (!parse_options(argc, argv, &options)) {
     return 2;
@@ -515,6 +600,8 @@ int main(int argc, char **argv) {
     serve_report_subject(ssl);
   } else if (strcmp(options.mode, "echo") == 0) {
     serve_echo(ssl);
+  } else if (strcmp(options.mode, "echo-report") == 0) {
+    serve_echo_report(ssl);
   } else if (strcmp(options.mode, "close-notify") == 0) {
     serve_close_notify(ssl, options.plaintext);
   } else {

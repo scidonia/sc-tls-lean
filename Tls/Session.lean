@@ -13,7 +13,8 @@ can all drive the same session. The library imports no concurrency runtime.
 
 A caller serialises every call on one session and drives one direction at a time; the native
 handle is not thread-safe and is not shared. `free` is the only release, and it may be called more
-than once. A call on a session that has been freed fails with an `IO.Error` naming the operation
+than once; `Session.abandon` ends a session without releasing it, so the caller still calls `free`
+afterward. A call on a session that has been freed fails with an `IO.Error` naming the operation
 instead of reaching the released native handle.
 
 ## Driving a session
@@ -40,6 +41,14 @@ waits for the peer.
   direction moves. `refused` means the session produced no `close_notify` — the handshake has not
   completed, or OpenSSL was in the middle of another operation — so the peer sees an abrupt end and
   the caller must not report a clean close.
+* `Session.abandon` gives up a session whose send is in flight. It is terminal: no further protocol
+  call reaches the bridge, `takeOutput` returns no ciphertext, `write` fails with an `IO.Error`
+  naming the operation, and `shutdown` reports `refused` without queuing an alert, so the caller
+  records an abrupt close. Abandon does not release the native handle; the caller must still call
+  `free`, which remains the sole and idempotent release.
+* OpenSSL cannot cancel or rewind a record it has already encrypted. Dropping encrypted output that
+  was never sent advances the sender's TLS sequence, so the peer cannot parse a later
+  `close_notify`; no clean close is possible from an abandoned send.
 * A session at rest queues its `close_notify` even after a caller stopped writing between records.
   A write that reported a want and was never retried has left OpenSSL's retry contract; `shutdown`
   still reports what it actually queued rather than inventing an alert. A transport that has already
@@ -107,6 +116,7 @@ inductive Op where
   | takeOutput
   | negotiatedAlpn
   | shutdown
+  | abandon
   | free
 
 /-- One operation a caller can ask a session to perform. Every carried value is a caller-visible
@@ -121,6 +131,7 @@ inductive Command : Op → Type where
   | takeOutput : Command .takeOutput
   | negotiatedAlpn : Command .negotiatedAlpn
   | shutdown : Command .shutdown
+  | abandon : Command .abandon
   | free : Command .free
 
 /-- The result of one operation, indexed by that operation so the response cannot be paired with
@@ -136,6 +147,7 @@ inductive Response : Op → Type where
   | output (bytes : ByteArray) : Response .takeOutput
   | alpn (protocol : Option String) : Response .negotiatedAlpn
   | shutDown (outcome : ShutdownOutcome) : Response .shutdown
+  | abandoned : Response .abandon
   | freed : Response .free
 
 /-! ## The bridge interface
@@ -184,11 +196,13 @@ A session value is only a command dispatcher. The native state lives in a privat
 the dispatcher closes over, so eliminating a session exposes the dispatcher and nothing else: no
 `USize` handle and no mutable cell are reachable from a session value. -/
 
-/-- The native session's state: the bridge pointer and whether `free` has released it. The
-structure is private and only ever reachable through the dispatcher's closure. -/
+/-- The native session's state: the bridge pointer, whether `free` has released it, and whether
+`abandon` has ended the session for good. The structure is private and only ever reachable through
+the dispatcher's closure. -/
 private structure State where
   handle : Handle
   released : Bool
+  abandoned : Bool
 
 /-- One TLS session. The constructor is private, so `Session.new` is the only way to obtain one,
 and the only fields are the private command dispatcher, which closes over the native state, and a
@@ -205,13 +219,24 @@ namespace Session
 applied here so a `Nat` larger than a machine word cannot wrap into a short (or zero) request. -/
 private def readLimit : Nat := 1024 * 1024
 
-/-- The native handle, or a loud failure naming the operation when the session was already freed.
-The caller contract is one caller per session, so the check and the native call that follows it
-cannot race. -/
-private def guardHandle (cell : IO.Ref State) (operation : String) : IO Handle := do
+/-- Refuse a released session with the existing operation-naming error, or return its state. This
+is the release check shared by every terminal path, so a post-free call keeps the same refusal even
+when the session was abandoned first. -/
+private def guardReleased (cell : IO.Ref State) (operation : String) : IO State := do
   let state ← cell.get
   if state.released then
     throw <| IO.userError s!"Tls.Session.{operation}: the session was already freed"
+  else
+    pure state
+
+/-- The native handle for an operation that may reach the bridge. It applies the release check
+first, then refuses an abandoned session so no bridge-driving operation resumes after abandonment.
+The caller contract is one caller per session, so the check and the native call that follows cannot
+race. -/
+private def guardHandle (cell : IO.Ref State) (operation : String) : IO Handle := do
+  let state ← guardReleased cell operation
+  if state.abandoned then
+    throw <| IO.userError s!"Tls.Session.{operation}: the session was abandoned"
   else
     pure state.handle
 
@@ -225,9 +250,10 @@ private def release (cell : IO.Ref State) : IO Unit := do
     cell.set { state with released := true }
     sctlsFree state.handle
 
-/-- The one dispatcher a session carries: run a command against the captured native state. Every
-command that acts on the bridge reads the state through `guardHandle`, so a released session is
-refused before any native call. -/
+/-- The one dispatcher a session carries: run a command against the captured native state. A
+command that acts on the bridge reads the state through `guardHandle`, so a freed or abandoned
+session is refused before any native call. An abandoned session that has not been freed answers
+`takeOutput` and `shutdown` from the recorded state; `free` remains its native release. -/
 private def stepOf (cell : IO.Ref State) :
     (op : Op) → Command op → IO (Except Error (Response op))
   | _, .handshake => do
@@ -252,14 +278,27 @@ private def stepOf (cell : IO.Ref State) :
     | .error error => pure (.error error)
     | .ok outcome => pure (.ok (.wrote outcome))
   | _, .takeOutput => do
-    let bytes ← sctlsTakeOutput (← guardHandle cell "takeOutput")
-    pure (.ok (.output bytes))
+    let state ← guardReleased cell "takeOutput"
+    if state.abandoned then
+      pure (.ok (.output .empty))
+    else do
+      let bytes ← sctlsTakeOutput state.handle
+      pure (.ok (.output bytes))
   | _, .negotiatedAlpn => do
     let protocol ← sctlsAlpnSelected (← guardHandle cell "negotiatedAlpn")
     pure (.ok (.alpn protocol))
   | _, .shutdown => do
-    let outcome ← sctlsShutdown (← guardHandle cell "shutdown")
-    pure (.ok (.shutDown outcome))
+    let state ← guardReleased cell "shutdown"
+    if state.abandoned then
+      pure (.ok (.shutDown .refused))
+    else do
+      let outcome ← sctlsShutdown state.handle
+      pure (.ok (.shutDown outcome))
+  | _, .abandon => do
+    let state ← guardReleased cell "abandon"
+    unless state.abandoned do
+      cell.set { state with abandoned := true }
+    pure (.ok .abandoned)
   | _, .free => do
     release cell
     pure (.ok .freed)
@@ -290,7 +329,7 @@ def new (cfg : Config) : IO (Except Error Session) := do
       match ← sctlsNew cfg.host cfg.caFile cfg.clientCertFile cfg.clientKeyFile alpnCsv with
       | .error error => pure (.error error)
       | .ok handle =>
-        let cell ← IO.mkRef ({ handle := handle, released := false } : State)
+        let cell ← IO.mkRef ({ handle := handle, released := false, abandoned := false } : State)
         pure (.ok { step := stepOf cell, identity := cfg.clientCertFile.isSome })
 
 /-- Whether this session carried a client identity. It is `true` only for a session that
@@ -367,6 +406,20 @@ def shutdown (s : Session) : IO ShutdownOutcome := do
   match ← s.step .shutdown .shutdown with
   | .ok (.shutDown outcome) => pure outcome
   | .error error => unexpectedRefusal "shutdown" error
+
+/-- Give up a session whose send is in flight. Abandon is terminal: no further protocol call reaches
+the bridge, `takeOutput` reports no ciphertext, `write` fails with an `IO.Error` naming the
+operation, and `shutdown` reports `refused` without queuing an alert, so the caller records an abrupt
+close rather than a clean one. It does not release the native handle; the caller must still call
+`free`, which remains the sole and idempotent release.
+
+OpenSSL cannot cancel or rewind a record it has already encrypted. Dropping encrypted output that was
+never sent advances the sender's TLS sequence, so the peer cannot parse a later `close_notify`; no
+clean close is possible from an abandoned send. -/
+def abandon (s : Session) : IO Unit := do
+  match ← s.step .abandon .abandon with
+  | .ok .abandoned => pure ()
+  | .error error => unexpectedRefusal "abandon" error
 
 /-- Release the native session. Idempotent: a second call does nothing. Calls after it fail with an
 `IO.Error` naming the operation, so the released pointer is never reached. -/
