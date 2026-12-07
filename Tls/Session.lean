@@ -32,6 +32,11 @@ waits for the peer.
   has been sent.
 * Once the handshake has completed, `read` and `write` report `wantRead`/`wantWrite` the same way:
   feed the ciphertext that arrived, or send the ciphertext that was taken, and retry the call.
+* A TLS 1.3 peer with post-handshake authentication enabled may ask for a client identity after the
+  handshake, and `read` both processes that request and queues the session's answer. Call
+  `Session.takeOutput` after every `read`, including one that reports `wantRead`, before waiting for
+  the peer. A session opened without a client identity reports the peer's refusal as
+  `clientIdentityRequired` from `read`, not as a handshake refusal.
 * `Session.inputEof` tells the session that the transport ended. Call it once, after every received
   byte has been fed. Only then can `read` tell the peer's `close_notify` from a stream that stopped
   mid-way.
@@ -163,7 +168,8 @@ documents. The arguments the bridge borrows are marked `@&`, as the C declaratio
 
 @[extern "sctls_new"]
 private opaque sctlsNew (host : @& String) (caFile : @& Option String)
-    (clientCertFile : @& Option String) (clientKeyFile : @& Option String) (alpnCsv : @& String) :
+    (clientCertFile : @& Option String) (clientKeyFile : @& Option String) (alpnCsv : @& String)
+    (postHandshakeAuth : Bool) :
     IO (Except Error Handle)
 
 @[extern "sctls_handshake"]
@@ -327,12 +333,13 @@ private def unexpectedRefusal (operation : String) (error : Error) : IO α :=
 of `clientCertFile` and `clientKeyFile` is refused as `setup` before any native state is allocated.
 The ALPN offer is then encoded, so an entry the bridge's comma-separated form cannot carry is
 likewise refused as `setup` before that call. Supplying both identity paths hands the two PEM paths
-to the bridge, which loads and checks them before the handshake. The remaining refusals are the
-bridge's own: a `caFile` path where no file exists is `setup`, an existing file that cannot be
-loaded is `caFile`, an empty host is `setup`, and a value carrying an embedded NUL is `setup`
-because the C entry points cannot represent it without truncating it. A client certificate or key
-that cannot be loaded is `clientCertificate` or `clientKey`, and a key that does not match its
-certificate is `clientKeyCheck`. -/
+to the bridge, which loads and checks them before the handshake. `postHandshakeAuth` is handed to the
+bridge as well, which asks OpenSSL to advertise the TLS 1.3 extension before any handshake call. The
+remaining refusals are the bridge's own: a `caFile` path where no file exists is `setup`, an existing
+file that cannot be loaded is `caFile`, an empty host is `setup`, and a value carrying an embedded
+NUL is `setup` because the C entry points cannot represent it without truncating it. A client
+certificate or key that cannot be loaded is `clientCertificate` or `clientKey`, and a key that does
+not match its certificate is `clientKeyCheck`. -/
 def new (cfg : Config) : IO (Except Error Session) := do
   if cfg.clientCertFile.isSome != cfg.clientKeyFile.isSome then
     pure (.error .setup)
@@ -340,7 +347,8 @@ def new (cfg : Config) : IO (Except Error Session) := do
     match cfg.alpnCsv with
     | .error error => pure (.error error)
     | .ok alpnCsv =>
-      match ← sctlsNew cfg.host cfg.caFile cfg.clientCertFile cfg.clientKeyFile alpnCsv with
+      match ← sctlsNew cfg.host cfg.caFile cfg.clientCertFile cfg.clientKeyFile alpnCsv
+        cfg.postHandshakeAuth with
       | .error error => pure (.error error)
       | .ok handle =>
         let cell ← IO.mkRef ({ handle := handle, released := false, abandoned := false } : State)
@@ -381,7 +389,13 @@ def inputEof (s : Session) : IO Unit := do
 /-- Read up to `max` bytes of plaintext without blocking. `data` carries the bytes, `eof` is the
 peer's `close_notify` and nothing else, and `wantRead`/`wantWrite` mean the caller must feed
 ciphertext or send output before reading again. A want is progress, not an error, so it is never
-reported as a synthetic `Error`. A `max` of zero asks for nothing and reports `wantRead`. -/
+reported as a synthetic `Error`. A `max` of zero asks for nothing and reports `wantRead`.
+
+A session opened with `postHandshakeAuth` may receive a TLS 1.3 CertificateRequest on this path,
+after the handshake: a configured client identity is presented, and the answer is queued as output.
+The caller must therefore drain `takeOutput` after every `read`, including one that reports
+`wantRead`, before waiting for the peer. A session without a configured identity reports the peer's
+`certificate_required` alert as `.clientIdentityRequired` here rather than as a handshake refusal. -/
 def read (s : Session) (max : Nat) : IO (Except Error ReadOutcome) := do
   match ← s.step .read (.read max) with
   | .error error => pure (.error error)

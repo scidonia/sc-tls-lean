@@ -58,6 +58,21 @@
     raises an `IO.Error` naming `Tls.Session.failure?` and the release, instead of reaching the released handle.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S13-abandoned` — `failure?` on an abandoned
     session reports no failure.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S14-after-data` — after the handshake, the
+    enabled client sends its request; the peer compares the received bytes with the configured request before
+    it asks for an identity, then reports the request and the subject of the certificate it verified, which the
+    case binds to the configured payload and certificate path.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S14-before-data` — the peer requests the
+    post-handshake identity immediately after the handshake, before any application byte; the client services
+    it through the public read, the peer verifies the configured subject, and the client then reads back
+    exactly the request it sent.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S14-no-identity` — an enabled client without an
+    identity reports the peer's post-handshake refusal as `.clientIdentityRequired` from its first terminal
+    read, not as a handshake refusal.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S14-opt-out` — the default ClientHello omits
+    the post-handshake extension and the peer's request API reports exactly
+    `SSL_R_EXTENSION_NOT_RECEIVED`; a same-invocation enabled control advertises the extension, completes the
+    request, and has the configured subject verified.
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh` — C1–C8, the bridge contracts and their same-run
     positive controls.
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh --valgrind` — the bridge run under memcheck plus the
@@ -114,6 +129,20 @@
   while the read reports `.record`.
 - `S13-released` — after `free`, `failure?` raises an `IO.Error` naming `Tls.Session.failure?` and the release.
 - `S13-abandoned` — after `abandon`, `failure?` reports none.
+- `S14-after-data` — after a completed TLS 1.3 handshake the enabled client sends its request, and the peer
+  compares the received bytes with the configured request before it requests the post-handshake identity. It
+  then reports the received request and the subject of the certificate it verified; the case requires both to
+  match the configured payload and the subject of the exact configured certificate path.
+- `S14-before-data` — the peer requests the post-handshake identity immediately after the handshake, before
+  any application byte. The client services it through the public read, the peer reports the subject of the
+  certificate it verified, and the client then sends the request and reads back exactly that echo, proving
+  subsequent request data is handled.
+- `S14-no-identity` — an enabled client without an identity has the peer's post-handshake request refused as
+  the TLS 1.3 `certificate_required` alert, which its first terminal public read reports as
+  `.clientIdentityRequired`.
+- `S14-opt-out` — the default `postHandshakeAuth` ClientHello omits the post-handshake extension and the
+  peer's supported request API reports exactly `SSL_R_EXTENSION_NOT_RECEIVED`. The same invocation's enabled
+  control has the extension present, completes the request, and has the configured subject verified.
 - `FC1` — not shipped: C5 preflight and trust-anchor path classification.
 - `FC2` — not shipped: Valgrind missing, malformed, duplicate, and valid count controls.
 - `FC3` — not shipped: successful-child stderr suppression.

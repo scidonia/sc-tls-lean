@@ -60,7 +60,8 @@ if [ "$filter_set" -eq 1 ]; then
     S11-incomplete-pair | S11-cert-load | S11-key-load | S11-identity-status | \
     S11-key-check | S11-mtls | S12-abandon | \
     S13-alert | S13-buffered | S13-idle | S13-abort | S13-other-alert | \
-    S13-record | S13-released | S13-abandoned) ;;
+    S13-record | S13-released | S13-abandoned | \
+    S14-after-data | S14-before-data | S14-no-identity | S14-opt-out) ;;
   *)
     printf 'suite: unknown case %s\n' "$filter" >&2
     exit 2
@@ -1112,6 +1113,55 @@ if [ "$filter_set" -eq 0 ] || [ "$filter" = S11-mtls ]; then
           --peer-port-no-identity "$no_identity_port" --peer-port-tls12 "$tls12_port"
       fi
     fi
+  fi
+  stop_extra_peers
+fi
+
+# S14: post-handshake authentication is opt-in. The peer requests the identity only after the initial
+# handshake, compares the exact request bytes before asking in the after-data case, and reports the subject of
+# the certificate it verified. The opt-out case runs a default-off client and an enabled client with the same
+# on-wire detector in one invocation.
+pha_request="post-handshake-request-before-identity"
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S14-after-data ]; then
+  if start_peer S14-after-data "$server_cert" "$server_key" \
+    --mode pha-after-data --min-proto tls1.3 --max-proto tls1.3 \
+    --require-client-cert "$client_ca" --plaintext "$pha_request"; then
+    invoke_case S14-after-data --ca "$ca_cert" --client-cert "$client_cert" \
+      --client-key "$client_key" --peer-port "$peer_port" --request "$pha_request"
+  fi
+  stop_peer
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S14-before-data ]; then
+  if start_peer S14-before-data "$server_cert" "$server_key" \
+    --mode pha-before-data --min-proto tls1.3 --max-proto tls1.3 \
+    --require-client-cert "$client_ca" --plaintext "$pha_request"; then
+    invoke_case S14-before-data --ca "$ca_cert" --client-cert "$client_cert" \
+      --client-key "$client_key" --peer-port "$peer_port" --request "$pha_request"
+  fi
+  stop_peer
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S14-no-identity ]; then
+  if start_peer S14-no-identity "$server_cert" "$server_key" \
+    --mode pha-no-identity --min-proto tls1.3 --max-proto tls1.3 \
+    --require-client-cert "$client_ca"; then
+    invoke_case S14-no-identity --ca "$ca_cert" --peer-port "$peer_port"
+  fi
+  stop_peer
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S14-opt-out ]; then
+  pha_control_port=""
+  if start_extra_peer S14-opt-out-control "$server_cert" "$server_key" \
+    --mode pha-status --min-proto tls1.3 --max-proto tls1.3 \
+    --require-client-cert "$client_ca"; then
+    pha_control_port=$extra_port
+    if start_peer S14-opt-out "$server_cert" "$server_key" \
+      --mode pha-status --min-proto tls1.3 --max-proto tls1.3 \
+      --require-client-cert "$client_ca"; then
+      invoke_case S14-opt-out --ca "$ca_cert" --client-cert "$client_cert" \
+        --client-key "$client_key" --peer-port "$peer_port" \
+        --peer-port-pha-control "$pha_control_port"
+    fi
+    stop_peer
   fi
   stop_extra_peers
 fi

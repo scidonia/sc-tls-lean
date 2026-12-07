@@ -25,6 +25,14 @@
   reported as `clientIdentityRequired`. The TLS 1.2 alert carries no dedicated reason and is reported as
   `handshake`.
 
+  Post-handshake authentication is opt-in for the same per-session configuration. When the caller enables it,
+  the session asks OpenSSL to advertise the TLS 1.3 `post_handshake_auth` extension before the first handshake
+  call, so a TLS 1.3 peer may send a CertificateRequest after the handshake. The read path processes that request
+  and answers it from the configured identity, queuing the answer as output; a session with no identity reports
+  the peer's `certificate_required` alert through the same `clientIdentityRequired` mapping as the initial
+  handshake. With the flag off the extension is absent, so a peer's supported post-handshake request fails on
+  the peer's side before anything is sent.
+
   ALPN is configured per session from the caller's comma-separated list, encoded here into the wire form the
   extension carries, and that exact wire offer is retained for the life of the session. A nonempty protocol the
   peer selected is accepted only when it is valid UTF-8 and equals one complete offered protocol; any other
@@ -507,11 +515,13 @@ key path, or the ALPN list cannot be represented by the C-string entry points th
 refused as `setup` before those calls; an empty host is refused the same way because it would configure no
 identity to check. Supplying exactly one of the client certificate and key paths is likewise `setup`; when both
 are supplied the certificate and key are loaded into the context and checked against each other before any
-handshake byte, refused as `clientCertificate`, `clientKey`, or `clientKeyCheck` at the step that failed.
-Returns the handle, or the typed refusal, and releases everything it allocated on the way out. */
+handshake byte, refused as `clientCertificate`, `clientKey`, or `clientKeyCheck` at the step that failed. When
+the caller enables post-handshake authentication, the extension is enabled on the session object before it is
+returned, so the ClientHello advertises it. Returns the handle, or the typed refusal, and releases everything it
+allocated on the way out. */
 LEAN_EXPORT lean_object *sctls_new(b_lean_obj_arg host_obj, b_lean_obj_arg ca_obj,
                                    b_lean_obj_arg cert_obj, b_lean_obj_arg key_obj,
-                                   b_lean_obj_arg alpn_obj) {
+                                   b_lean_obj_arg alpn_obj, uint8_t post_handshake_auth) {
   size_t host_length = lean_string_size(host_obj) - 1;
   const char *host = lean_string_cstr(host_obj);
   size_t ca_length = 0;
@@ -640,6 +650,11 @@ LEAN_EXPORT lean_object *sctls_new(b_lean_obj_arg host_obj, b_lean_obj_arg ca_ob
   /* `SSL_set_bio` takes ownership of both buffers; the failure below releases them through the session. */
   SSL_set_bio(ssl, read_bio, write_bio);
   SSL_set_connect_state(ssl);
+  /* Whether the ClientHello advertises the TLS 1.3 `post_handshake_auth` extension is decided before the first
+     handshake byte, so an enabled session asks for it here. `SSL_set_post_handshake_auth` returns void. */
+  if (post_handshake_auth != 0) {
+    SSL_set_post_handshake_auth(ssl, 1);
+  }
 
   X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
   X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
