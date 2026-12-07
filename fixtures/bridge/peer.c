@@ -18,6 +18,16 @@
     truncate       send one plaintext message, then end the TCP stream without a close_notify
     report-subject after a successful handshake, send the RFC 2253 subject of the client certificate this
                    peer actually observed, line-prefixed `client-subject=`, then send a close_notify
+    pha-after-data read the exact `--plaintext` request bytes, compare them before requesting post-handshake
+                   authentication, then report `request-hex=<hex>` and `client-subject=<subject>` and close
+    pha-before-data request post-handshake authentication immediately after the handshake, report
+                   `client-subject=<subject>`, then read and echo the exact `--plaintext` bytes
+    pha-no-identity request post-handshake authentication immediately after the handshake from a client that
+                   presents no identity; the client's own read reports the peer's refusal
+    pha-status     report whether the ClientHello advertised the `post_handshake_auth` extension as
+                   `extension=<present|absent>`, then report the result of
+                   `SSL_verify_client_post_handshake` as `pha-result=<SSL_R_EXTENSION_NOT_RECEIVED|ok>`
+                   (and `client-subject=<subject>` when the request succeeded)
     count-bytes    do no TLS at all: accept two connections, read each one's raw bytes until the client ends
                    its write side, and answer that same connection with `connection=<n> bytes=<count>`
 
@@ -42,6 +52,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -132,6 +143,8 @@ static int parse_options(int argc, char **argv, peer_options *options) {
       if (strcmp(value, "echo") != 0 && strcmp(value, "echo-report") != 0 &&
           strcmp(value, "close-notify") != 0 &&
           strcmp(value, "truncate") != 0 && strcmp(value, "report-subject") != 0 &&
+          strcmp(value, "pha-after-data") != 0 && strcmp(value, "pha-before-data") != 0 &&
+          strcmp(value, "pha-no-identity") != 0 && strcmp(value, "pha-status") != 0 &&
           strcmp(value, "count-bytes") != 0) {
         fprintf(stderr, "peer: unknown mode %s\n", value);
         return 0;
@@ -369,6 +382,304 @@ static void serve_report_subject(SSL *ssl) {
   }
 }
 
+/* Whether this mode asks the client for a post-handshake identity, so the peer enables the TLS 1.3
+   `SSL_VERIFY_POST_HANDSHAKE` verify flag instead of requesting a certificate during the handshake. */
+static int is_post_handshake_mode(const char *mode) {
+  return strcmp(mode, "pha-after-data") == 0 || strcmp(mode, "pha-before-data") == 0 ||
+         strcmp(mode, "pha-no-identity") == 0 || strcmp(mode, "pha-status") == 0;
+}
+
+/* Record whether the ClientHello carried the TLS 1.3 post_handshake_auth extension. */
+static int detect_post_handshake_extension(SSL *ssl, int *alert, void *arg) {
+  (void)alert;
+  int *present = (int *)arg;
+  const unsigned char *extension = NULL;
+  size_t length = 0;
+  *present = SSL_client_hello_get0_ext(ssl, TLSEXT_TYPE_post_handshake_auth, &extension, &length);
+  return SSL_CLIENT_HELLO_SUCCESS;
+}
+
+/* Write one complete plaintext line over the established session. */
+static int write_report_line(SSL *ssl, const char *line) {
+  size_t length = strlen(line);
+  if (length == 0) {
+    return 1;
+  }
+  if (SSL_write(ssl, line, (int)length) <= 0) {
+    report_openssl("report write");
+    return 0;
+  }
+  return 1;
+}
+
+/* Write the RFC 2253 `client-subject=<subject>` line for the certificate this session verified. */
+static int write_client_subject(SSL *ssl) {
+  X509 *peer = SSL_get1_peer_certificate(ssl);
+  if (peer == NULL) {
+    fprintf(stderr, "peer: no client certificate was present to report\n");
+    ERR_clear_error();
+    return 0;
+  }
+  X509_NAME *name = X509_get_subject_name(peer);
+  BIO *memory = BIO_new(BIO_s_mem());
+  if (name == NULL || memory == NULL) {
+    report_openssl("client subject");
+    BIO_free(memory);
+    X509_free(peer);
+    return 0;
+  }
+  if (X509_NAME_print_ex(memory, name, 0, XN_FLAG_RFC2253) < 0) {
+    report_openssl("client subject");
+    BIO_free(memory);
+    X509_free(peer);
+    return 0;
+  }
+  char *data = NULL;
+  long length = BIO_get_mem_data(memory, &data);
+  int result = 0;
+  if (length > 0) {
+    char line[1024];
+    int written = snprintf(line, sizeof line, "client-subject=%.*s\n", (int)length, data);
+    if (written <= 0 || written >= (int)sizeof line) {
+      fprintf(stderr, "peer: the observed client subject did not fit the report line\n");
+    } else {
+      result = write_report_line(ssl, line);
+    }
+  } else {
+    fprintf(stderr, "peer: the observed client subject was empty\n");
+  }
+  BIO_free(memory);
+  X509_free(peer);
+  return result;
+}
+
+/* Write the bytes as lowercase hexadecimal, for a report that binds exact received plaintext. */
+static void format_hex(const unsigned char *data, size_t length, char *out) {
+  static const char digits[] = "0123456789abcdef";
+  for (size_t index = 0; index < length; index++) {
+    out[index * 2] = digits[data[index] >> 4];
+    out[index * 2 + 1] = digits[data[index] & 0x0f];
+  }
+  out[length * 2] = '\0';
+}
+
+/* Read exactly `wanted` plaintext bytes; a short read ends the attempt. */
+static int read_exact_plaintext(SSL *ssl, unsigned char *buffer, size_t wanted) {
+  size_t total = 0;
+  while (total < wanted) {
+    int count = SSL_read(ssl, buffer + total, (int)(wanted - total));
+    if (count <= 0) {
+      ERR_clear_error();
+      return 0;
+    }
+    total += (size_t)count;
+  }
+  return 1;
+}
+
+/* Echo exactly these plaintext bytes, in order. */
+static int echo_exact_plaintext(SSL *ssl, const unsigned char *buffer, size_t length) {
+  size_t offset = 0;
+  while (offset < length) {
+    int written = SSL_write(ssl, buffer + offset, (int)(length - offset));
+    if (written <= 0) {
+      report_openssl("echo write");
+      ERR_clear_error();
+      return 0;
+    }
+    offset += (size_t)written;
+  }
+  return 1;
+}
+
+/* Consume the client's post-handshake Certificate flight. OpenSSL delivers that flight to `SSL_read`, not to
+   `SSL_do_handshake`, and a blocking read would then wait for application data the client has no reason to
+   send. The connection is switched to nonblocking for a bounded wait: each read consumes the post-handshake
+   messages that have arrived, and `poll` waits for the next record until the identity appears or the peer's
+   own timeout expires. */
+static int drive_post_handshake_response(SSL *ssl, int connection, int require_identity) {
+  int flags = fcntl(connection, F_GETFL, 0);
+  if (flags < 0 || fcntl(connection, F_SETFL, flags | O_NONBLOCK) < 0) {
+    fprintf(stderr, "peer: could not make the connection nonblocking: %s\n", strerror(errno));
+    return 0;
+  }
+  int result = 0;
+  unsigned char probe = 0;
+  for (int attempt = 0; attempt < 50; attempt++) {
+    errno = 0;
+    int count = SSL_read(ssl, &probe, 1);
+    int error = count <= 0 ? SSL_get_error(ssl, count) : 0;
+    int identity = SSL_get0_peer_certificate(ssl) != NULL;
+    ERR_clear_error();
+    if (identity) {
+      result = 1;
+      break;
+    }
+    if (count > 0) {
+      /* Application data before the identity is not this control's shape; stop rather than consume more. */
+      break;
+    }
+    if (error != SSL_ERROR_WANT_READ) {
+      /* A refusal such as certificate_required is the no-identity outcome; the client observes the alert. */
+      result = require_identity ? 0 : 1;
+      break;
+    }
+    struct pollfd ready = {.fd = connection, .events = POLLIN, .revents = 0};
+    if (poll(&ready, 1, 100) <= 0) {
+      break;
+    }
+  }
+  if (fcntl(connection, F_SETFL, flags) < 0) {
+    fprintf(stderr, "peer: could not restore the connection flags: %s\n", strerror(errno));
+    return 0;
+  }
+  return result;
+}
+
+/* Ask the client for a post-handshake identity and drive the resulting flight. */
+static int request_post_handshake_identity(SSL *ssl, int connection) {
+  if (SSL_verify_client_post_handshake(ssl) != 1) {
+    report_openssl("post-handshake request");
+    return 0;
+  }
+  if (SSL_do_handshake(ssl) != 1) {
+    report_openssl("post-handshake handshake");
+    return 0;
+  }
+  if (!drive_post_handshake_response(ssl, connection, 1)) {
+    fprintf(stderr, "peer: the client's post-handshake identity did not arrive\n");
+    return 0;
+  }
+  return 1;
+}
+
+/* S14-after-data: the request bytes arrive before the peer asks for an identity. The comparison happens
+   first, so a mismatch never reaches `SSL_verify_client_post_handshake`; only the request the client actually
+   sent is reported, in hexadecimal, next to the subject of the certificate the peer verified. */
+static void serve_pha_after_data(SSL *ssl, int connection, const char *expected) {
+  size_t wanted = strlen(expected);
+  if (wanted == 0 || wanted > 2048) {
+    fprintf(stderr, "peer: the expected request length is out of range\n");
+    return;
+  }
+  unsigned char received[2048];
+  if (!read_exact_plaintext(ssl, received, wanted)) {
+    fprintf(stderr, "peer: the client sent fewer than %zu request bytes\n", wanted);
+    return;
+  }
+  if (memcmp(received, expected, wanted) != 0) {
+    fprintf(stderr, "peer: the client request did not match the configured expected bytes\n");
+    return;
+  }
+  if (!request_post_handshake_identity(ssl, connection)) {
+    return;
+  }
+  char hex[4096 + 1];
+  format_hex(received, wanted, hex);
+  char line[4096 + 32];
+  int written = snprintf(line, sizeof line, "request-hex=%s\n", hex);
+  if (written <= 0 || written >= (int)sizeof line) {
+    fprintf(stderr, "peer: the request report did not fit its line\n");
+    return;
+  }
+  if (!write_report_line(ssl, line) || !write_client_subject(ssl)) {
+    return;
+  }
+  if (SSL_shutdown(ssl) < 0) {
+    report_openssl("shutdown");
+  }
+}
+
+/* S14-before-data: the identity is requested before any application byte is read. The subject is reported
+   first, which also proves the client serviced the request, and then the exact expected payload is read and
+   echoed before the peer closes. */
+static void serve_pha_before_data(SSL *ssl, int connection, const char *expected) {
+  size_t wanted = strlen(expected);
+  if (wanted == 0 || wanted > 2048) {
+    fprintf(stderr, "peer: the expected request length is out of range\n");
+    return;
+  }
+  if (!request_post_handshake_identity(ssl, connection)) {
+    return;
+  }
+  if (!write_client_subject(ssl)) {
+    return;
+  }
+  unsigned char received[2048];
+  if (!read_exact_plaintext(ssl, received, wanted)) {
+    fprintf(stderr, "peer: the client sent fewer than %zu request bytes after the identity request\n", wanted);
+    return;
+  }
+  if (memcmp(received, expected, wanted) != 0) {
+    fprintf(stderr, "peer: the client request did not match the configured expected bytes\n");
+    return;
+  }
+  if (!echo_exact_plaintext(ssl, received, wanted)) {
+    return;
+  }
+  if (SSL_shutdown(ssl) < 0) {
+    report_openssl("shutdown");
+  }
+}
+
+/* S14-no-identity: request an identity from a client that has none. The peer's measured refusal reaches the
+   client as the TLS 1.3 certificate_required alert; the client's own read reports it. */
+static void serve_pha_no_identity(SSL *ssl, int connection) {
+  if (SSL_verify_client_post_handshake(ssl) != 1) {
+    report_openssl("post-handshake request");
+    return;
+  }
+  (void)SSL_do_handshake(ssl);
+  ERR_clear_error();
+  /* Drive the client's empty Certificate through the read path so OpenSSL emits certificate_required. */
+  (void)drive_post_handshake_response(ssl, connection, 0);
+  if (SSL_shutdown(ssl) < 0) {
+    report_openssl("shutdown");
+  }
+}
+
+/* S14-opt-out: report the ClientHello extension observation and the exact reason the supported request API
+   returned. The enabled control connects to the same detector and reports the successful request and the
+   verified subject. */
+static void serve_pha_status(SSL *ssl, int connection, int extension_present) {
+  char line[128];
+  int written = snprintf(line, sizeof line, "extension=%s\n", extension_present ? "present" : "absent");
+  if (written <= 0 || written >= (int)sizeof line || !write_report_line(ssl, line)) {
+    return;
+  }
+  if (SSL_verify_client_post_handshake(ssl) == 1) {
+    if (SSL_do_handshake(ssl) != 1) {
+      report_openssl("post-handshake handshake");
+      ERR_clear_error();
+      write_report_line(ssl, "pha-result=handshake-failed\n");
+    } else if (!drive_post_handshake_response(ssl, connection, 1)) {
+      write_report_line(ssl, "pha-result=identity-missing\n");
+    } else {
+      if (!write_report_line(ssl, "pha-result=ok\n")) {
+        return;
+      }
+      if (!write_client_subject(ssl)) {
+        return;
+      }
+    }
+  } else {
+    unsigned long error = ERR_get_error();
+    int reason = ERR_GET_REASON(error);
+    ERR_clear_error();
+    if (reason == SSL_R_EXTENSION_NOT_RECEIVED) {
+      write_report_line(ssl, "pha-result=SSL_R_EXTENSION_NOT_RECEIVED\n");
+    } else {
+      written = snprintf(line, sizeof line, "pha-result=unexpected-reason-%d\n", reason);
+      if (written > 0 && written < (int)sizeof line) {
+        write_report_line(ssl, line);
+      }
+    }
+  }
+  if (SSL_shutdown(ssl) < 0) {
+    report_openssl("shutdown");
+  }
+}
+
 /* Send one complete raw line over a connection, without SIGPIPE if the client has already ended its side. */
 static int send_all(int connection, const char *data, size_t length) {
   size_t offset = 0;
@@ -565,7 +876,17 @@ int main(int argc, char **argv) {
       close(connection);
       return 4;
     }
-    SSL_CTX_set_verify(context, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+    int verify_flags = SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+    if (is_post_handshake_mode(options.mode)) {
+      /* The identity is requested from the established session, not during the initial handshake. */
+      verify_flags |= SSL_VERIFY_POST_HANDSHAKE;
+    }
+    SSL_CTX_set_verify(context, verify_flags, NULL);
+  }
+  int post_handshake_extension_present = 0;
+  if (strcmp(options.mode, "pha-status") == 0) {
+    SSL_CTX_set_client_hello_cb(context, detect_post_handshake_extension,
+                                &post_handshake_extension_present);
   }
 
   SSL *ssl = SSL_new(context);
@@ -598,6 +919,14 @@ int main(int argc, char **argv) {
 
   if (strcmp(options.mode, "report-subject") == 0) {
     serve_report_subject(ssl);
+  } else if (strcmp(options.mode, "pha-after-data") == 0) {
+    serve_pha_after_data(ssl, connection, options.plaintext);
+  } else if (strcmp(options.mode, "pha-before-data") == 0) {
+    serve_pha_before_data(ssl, connection, options.plaintext);
+  } else if (strcmp(options.mode, "pha-no-identity") == 0) {
+    serve_pha_no_identity(ssl, connection);
+  } else if (strcmp(options.mode, "pha-status") == 0) {
+    serve_pha_status(ssl, connection, post_handshake_extension_present);
   } else if (strcmp(options.mode, "echo") == 0) {
     serve_echo(ssl);
   } else if (strcmp(options.mode, "echo-report") == 0) {
