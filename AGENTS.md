@@ -73,6 +73,16 @@
     the post-handshake extension and the peer's request API reports exactly
     `SSL_R_EXTENSION_NOT_RECEIVED`; a same-invocation enabled control advertises the extension, completes the
     request, and has the configured subject verified.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S15-env-file` — with `SSL_CERT_FILE` naming the
+    suite CA, a session with no `caFile` verifies the loopback peer.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S15-env-dir` — with `SSL_CERT_DIR` listing an
+    absent directory and then a hashed directory holding the suite CA, a session with no `caFile` verifies
+    the loopback peer.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S15-no-store` — with `SSL_CERT_FILE` and
+    `SSL_CERT_DIR` naming absent paths, a session with no `caFile` is refused as `setup` before any handshake
+    byte, and the same-run `--ca` control verifies the loopback peer.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S15-unusable-store` — the same refusal and
+    control when both variables name an existing file that holds no certificate and is no directory.
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh` — C1–C8, the bridge contracts and their same-run
     positive controls.
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh --valgrind` — the bridge run under memcheck plus the
@@ -143,6 +153,19 @@
 - `S14-opt-out` — the default `postHandshakeAuth` ClientHello omits the post-handshake extension and the
   peer's supported request API reports exactly `SSL_R_EXTENSION_NOT_RECEIVED`. The same invocation's enabled
   control has the extension present, completes the request, and has the configured subject verified.
+- `S15-env-file` — `SSL_CERT_FILE` names the suite CA; a session with no `caFile` completes against the echo
+  peer, so the environment still selects the platform store and no fallback bundle replaces it.
+- `S15-env-dir` — `SSL_CERT_DIR` is `<absent>:<hashed dir>`, the hashed directory holding only the suite CA
+  under its subject-hash name; a session with no `caFile` completes against the echo peer.
+- `S15-no-store` — `SSL_CERT_FILE` and `SSL_CERT_DIR` name paths the driver proved absent. A session with no
+  `caFile` is refused as `setup` when it is created; on the bridge before the platform-store probe the
+  session was created and every peer was then refused as `untrustedCa`. The same-run control adds `--ca` and
+  completes against the same peer.
+- `S15-unusable-store` — `SSL_CERT_FILE` and `SSL_CERT_DIR` both name one existing file that holds no
+  certificate. Existence alone is not a store, so the outcome and the control are those of `S15-no-store`.
+- Not covered by the suite: the distribution-bundle fallback, and one variable set while the other location
+  keeps its compiled-in default. Both depend on what exists at the linked OpenSSL's compiled-in paths, which no
+  environment variable changes. The suite does not cover the elevated-privilege rule either.
 - `FC1` — not shipped: C5 preflight and trust-anchor path classification.
 - `FC2` — not shipped: Valgrind missing, malformed, duplicate, and valid count controls.
 - `FC3` — not shipped: successful-child stderr suppression.

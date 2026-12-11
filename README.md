@@ -9,6 +9,36 @@ Non-goals: **no socket**, **no runtime**, and **no pump**. The library never ope
 a socket, imports no concurrency runtime, and contains no loop that pumps a session; each runtime's
 pump belongs to that runtime.
 
+## Platform trust store
+
+A session verifies against the platform's trust store, plus `Tls.Config.caFile` when one is given. The platform
+store is a CA file and a CA directory, each found separately:
+
+1. The file is `SSL_CERT_FILE` when set, otherwise `OPENSSLDIR/cert.pem` as compiled into the linked OpenSSL.
+2. The directory is `SSL_CERT_DIR` when set, otherwise `OPENSSLDIR/certs`. `SSL_CERT_DIR` may list several
+   directories separated by `:`, each in OpenSSL's hashed layout.
+3. When neither variable is set and the compiled-in file yields no certificate, the first of these bundles that
+   yields one is added. They are the files Go's `crypto/x509` probes on Linux
+   ([`certFiles` in `root_linux.go`](https://github.com/golang/go/blob/go1.27.3/src/crypto/x509/root_linux.go#L9-L17)):
+   `/etc/ssl/certs/ca-certificates.crt` (Debian, Ubuntu), `/etc/pki/tls/certs/ca-bundle.crt` (Fedora, RHEL 6),
+   `/etc/ssl/ca-bundle.pem` (openSUSE), `/etc/pki/tls/cacert.pem` (OpenELEC),
+   `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem` (CentOS, RHEL 7), and `/etc/ssl/cert.pem` (Alpine,
+   macOS).
+
+Step 3 matters because the OpenSSL a Lean executable links is usually not the host's. The static `libssl.a`
+and `libcrypto.a` in Lean's toolchain come first on the link path, and their `OPENSSLDIR` is where that
+OpenSSL was built: a `/nix/store` path on Linux, Homebrew's prefix on macOS. Without the fallback, a binary
+deployed to a host without that path trusts no roots at all.
+
+When the file yields no certificate, no directory exists, and there is no `caFile`, creating the session is
+refused as `.setup`, rather than refusing every peer as `.untrustedCa` during the handshake. A directory that
+exists but holds no certificates is not detected, so in that case the session is created and every peer is
+refused.
+
+Setting only one variable leaves the other location at its compiled-in default; set both to pin the roots a
+deployment uses. As in OpenSSL, both variables are ignored in a process running with elevated privileges, such as
+a setuid program.
+
 ## Client identity
 
 `Tls.Config` can carry `clientCertFile` and `clientKeyFile` paths for a PEM client certificate and its matching private key. Supply both or neither; setup rejects a one-sided pair.

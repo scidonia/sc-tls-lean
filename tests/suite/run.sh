@@ -61,7 +61,8 @@ if [ "$filter_set" -eq 1 ]; then
     S11-key-check | S11-mtls | S12-abandon | \
     S13-alert | S13-buffered | S13-idle | S13-abort | S13-other-alert | \
     S13-record | S13-released | S13-abandoned | \
-    S14-after-data | S14-before-data | S14-no-identity | S14-opt-out) ;;
+    S14-after-data | S14-before-data | S14-no-identity | S14-opt-out | \
+    S15-env-file | S15-env-dir | S15-no-store | S15-unusable-store) ;;
   *)
     printf 'suite: unknown case %s\n' "$filter" >&2
     exit 2
@@ -1164,6 +1165,76 @@ if [ "$filter_set" -eq 0 ] || [ "$filter" = S14-opt-out ]; then
     stop_peer
   fi
   stop_extra_peers
+fi
+
+# S15: the platform trust store. Each case runs with exactly the `SSL_CERT_FILE` and `SSL_CERT_DIR` it names
+# (`-` leaves a variable unset), and the driver's own values are restored afterwards. The hashed directory holds
+# only the suite CA under its OpenSSL subject-hash name, and the absent paths are proved absent here.
+invoke_with_store() {
+  local file=$1
+  local dir=$2
+  shift 2
+  local file_was_set=${SSL_CERT_FILE+set}
+  local file_was=${SSL_CERT_FILE-}
+  local dir_was_set=${SSL_CERT_DIR+set}
+  local dir_was=${SSL_CERT_DIR-}
+  unset SSL_CERT_FILE SSL_CERT_DIR
+  if [ "$file" != - ]; then
+    export SSL_CERT_FILE=$file
+  fi
+  if [ "$dir" != - ]; then
+    export SSL_CERT_DIR=$dir
+  fi
+  invoke_case "$@"
+  unset SSL_CERT_FILE SSL_CERT_DIR
+  if [ -n "$file_was_set" ]; then
+    export SSL_CERT_FILE=$file_was
+  fi
+  if [ -n "$dir_was_set" ]; then
+    export SSL_CERT_DIR=$dir_was
+  fi
+}
+absent_store_file="$tmp/store-absent.pem"
+absent_store_dir="$tmp/store-absent.d"
+hashed_store_dir="$tmp/store-hashed.d"
+unusable_store="$tmp/store-unusable.pem"
+if [ "$filter_set" -eq 0 ] || [ "${filter#S15-}" != "$filter" ]; then
+  if [ -e "$absent_store_file" ] || [ -e "$absent_store_dir" ]; then
+    printf 'suite: an absent trust-store path under %s already exists\n' "$tmp" >&2
+    exit 2
+  fi
+  if ! ca_hash=$(openssl x509 -hash -noout -in "$ca_cert") || [ -z "$ca_hash" ] ||
+    ! mkdir "$hashed_store_dir" || ! cp -- "$ca_cert" "$hashed_store_dir/$ca_hash.0"; then
+    printf 'suite: could not prepare the hashed trust-store directory %s\n' "$hashed_store_dir" >&2
+    exit 2
+  fi
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S15-env-file ]; then
+  if start_peer S15-env-file "$server_cert" "$server_key" --mode echo; then
+    invoke_with_store "$ca_cert" - S15-env-file --peer-port "$peer_port"
+  fi
+  stop_peer
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S15-env-dir ]; then
+  if start_peer S15-env-dir "$server_cert" "$server_key" --mode echo; then
+    invoke_with_store - "$absent_store_dir:$hashed_store_dir" S15-env-dir --peer-port "$peer_port"
+  fi
+  stop_peer
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S15-no-store ]; then
+  if start_peer S15-no-store "$server_cert" "$server_key" --mode echo; then
+    invoke_with_store "$absent_store_file" "$absent_store_dir" S15-no-store --ca "$ca_cert" \
+      --peer-port "$peer_port"
+  fi
+  stop_peer
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S15-unusable-store ]; then
+  printf 'not a PEM certificate\n' >"$unusable_store"
+  if start_peer S15-unusable-store "$server_cert" "$server_key" --mode echo; then
+    invoke_with_store "$unusable_store" "$unusable_store" S15-unusable-store --ca "$ca_cert" \
+      --peer-port "$peer_port"
+  fi
+  stop_peer
 fi
 
 # The bridge driver owns C1-C8 and their same-run positive controls; it runs unchanged as its own group. Its

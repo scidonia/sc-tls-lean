@@ -74,11 +74,15 @@ inductive Error where
 /-- One session's configuration. `host` is both the name the peer's certificate must carry and the
 SNI name the session sends; an IP literal is verified as an address and is sent without SNI.
 `caFile` is added to the platform trust store rather than replacing it, so a private authority
-extends the platform roots. `clientCertFile` and `clientKeyFile` are PEM paths that must be supplied
-together: a session presenting them completes a peer's client-authentication request, a session
-supplying neither keeps the server-only behaviour, and supplying only one is refused as `setup`.
-`alpn` is the offered protocol list, in preference order, and `postHandshakeAuth` opts into TLS 1.3
-post-handshake authentication, which the default leaves out. -/
+extends the platform roots. The platform store is the file and directory OpenSSL resolves from
+`SSL_CERT_FILE`, `SSL_CERT_DIR` and its compiled-in defaults, or, when neither variable is set and
+that file yields no certificate, the first common distribution bundle that yields one; with no store
+and no `caFile`, creating a session is refused as `setup`. `clientCertFile`
+and `clientKeyFile` are PEM paths that must be supplied together: a session presenting them
+completes a peer's client-authentication request, a session supplying neither keeps the
+server-only behaviour, and supplying only one is refused as `setup`. `alpn` is the offered
+protocol list, in preference order, and `postHandshakeAuth` opts into TLS 1.3 post-handshake
+authentication, which the default leaves out. -/
 structure Config where
   /-- The peer identity the certificate is verified against. -/
   host : String
