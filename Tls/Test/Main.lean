@@ -102,6 +102,9 @@
     S15-unusable-store
                   the same refusal and control when both variables name an existing file that holds no
                   certificate and is no directory
+    S16-fallback  with both store variables unset and the binary's compiled-in default file suppressed, a
+                  session with no `caFile` verifies the loopback peer through the distribution bundle and
+                  reads back the exact payload it sent
 
   Each peer-specific refusal is paired with an affirmative control that differs from it in exactly one input,
   inside the same driver run: `C2-trusted` for `C2` (only client trust changes), `C3-name-match` for `C3` (only
@@ -2453,6 +2456,45 @@ private def caseS15NoStore (options : Options) (pathsExist : Bool) : IO CaseResu
   else
     return .fail (joinReasons reasons)
 
+/-- S16-fallback: with `SSL_CERT_FILE` and `SSL_CERT_DIR` unset and the binary's compiled-in default file
+    suppressed, the distribution bundle is the only file store OpenSSL can add. The driver redirects the bundle
+    path to the suite CA and records that it did, so a completed handshake is a verified one through that
+    fallback. The payload the caller writes is echoed byte for byte, binding the peer's response to the exact
+    input. -/
+private def caseS16Fallback (options : Options) : IO CaseResult := do
+  for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"] do
+    if (← IO.getEnv name).isSome then
+      return .fail s!"the driver left {name} set"
+  withPeer options fun peer => do
+    match ← Tls.Session.new { host := fixtureHost } with
+    | .error error => return .fail s!"setup was refused with {describeSessionError error}"
+    | .ok session =>
+        try
+          match ← pumpSessionHandshake session peer false pumpFuel with
+          | .refused error => return .fail s!"the handshake was refused with {describeSessionError error}"
+          | .stuck reason => return .fail reason
+          | .complete =>
+              match ← writeSessionAll session peer orderedPayload 0 none pumpFuel with
+              | .error reason => return .fail reason
+              | .ok none => return .fail "the write accepted no bytes"
+              | .ok (some _) =>
+                  match ← Tls.Session.shutdown session with
+                  | .queued => do
+                      drainSessionOutput session peer pumpFuel
+                      let (received, stop) ← readSessionToEnd session peer false ByteArray.empty pumpFuel
+                      match stop with
+                      | .clean =>
+                          if received.toList == orderedPayload.toList then
+                            return .pass
+                          else
+                            return .fail s!"the peer echoed {received.size} bytes that did not match the {orderedPayload.size}-byte payload in order"
+                      | .refused error => return .fail s!"the read was refused with {describeSessionError error}"
+                      | .stuck reason => return .fail reason
+                  | outcome =>
+                      return .fail s!"the shutdown reported {describeSessionShutdown outcome}, expected queued"
+        finally
+          Tls.Session.free session
+
 private def runCase (options : Options) : IO CaseResult := do
   if options.caseName == "C1" then
     caseVerified options fixtureHost
@@ -2536,6 +2578,8 @@ private def runCase (options : Options) : IO CaseResult := do
     caseS15NoStore options (pathsExist := false)
   else if options.caseName == "S15-unusable-store" then
     caseS15NoStore options (pathsExist := true)
+  else if options.caseName == "S16-fallback" then
+    caseS16Fallback options
   else
     return .fail s!"unknown case {options.caseName}"
 

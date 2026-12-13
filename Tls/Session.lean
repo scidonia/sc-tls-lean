@@ -336,10 +336,14 @@ likewise refused as `setup` before that call. Supplying both identity paths hand
 to the bridge, which loads and checks them before the handshake. `postHandshakeAuth` is handed to the
 bridge as well, which asks OpenSSL to advertise the TLS 1.3 extension before any handshake call. The
 remaining refusals are the bridge's own: a `caFile` path where no file exists is `setup`, an existing
-file that cannot be loaded is `caFile`, an empty host is `setup`, and a value carrying an embedded
-NUL is `setup` because the C entry points cannot represent it without truncating it. A client
-certificate or key that cannot be loaded is `clientCertificate` or `clientKey`, and a key that does
-not match its certificate is `clientKeyCheck`. -/
+file that cannot be loaded is `caFile`, a host with no `caFile`, no certificate from the effective
+trust file (`SSL_CERT_FILE` when honored, else the compiled-in file) or from the distribution
+bundles consulted when neither trust override is in effect (both unset, or ignored for an elevated
+process), and no existing effective trust directory has no anchor and is likewise `setup`, an
+allocation failure while probing the trust directories for an entry is `allocation`, an empty host is
+`setup`, and a value carrying an embedded NUL is `setup` because the C entry points cannot represent
+it without truncating it. A client certificate or key that cannot be loaded is `clientCertificate`
+or `clientKey`, and a key that does not match its certificate is `clientKeyCheck`. -/
 def new (cfg : Config) : IO (Except Error Session) := do
   if cfg.clientCertFile.isSome != cfg.clientKeyFile.isSome then
     pure (.error .setup)

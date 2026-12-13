@@ -19,8 +19,9 @@
 - The commands that produce the evidence are:
   - `nix develop "path:$PWD" -c lake exe tls-contract` — S1. A bare invocation runs `tests/suite/run.sh` and
     exits with its status.
-  - `nix develop "path:$PWD" -c bash tests/suite/run.sh` — S1, the full suite from the shell. It runs S6, S7,
-    S9, S10, S11, S12, and C5 directly and then the unchanged bridge driver as its own group.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh` — S1, the full suite from the shell. It runs C5, S6,
+    S7, S9, S10, S11, S12, S13, S14, S15, and S16 directly and then the unchanged bridge driver as its own
+    group. S16-fallback runs on Linux and Darwin; on any other host the full suite prints that it is not run.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S9-session` — S9 only: sets up the loopback
     echo peer and runs the single public-session case. An unknown filtered case name exits 2.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S10-close` — S10-close only: sets up the
@@ -29,7 +30,7 @@
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S11-cert-load` — an invalid client certificate is refused as `.clientCertificate`.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S11-key-load` — an invalid client private key is refused as `.clientKey`.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S11-identity-status` — `hasIdentity` is false without the pair and true with it.
-  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S11-key-check` — a mismatched key is refused as `.clientKeyCheck` before peer bytes; receive-timeout, genuine-EOF, and EINTR controls run with it.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S11-key-check` — a mismatched key is refused as `.clientKeyCheck` before peer bytes; receive-timeout, genuine-EOF, and EINTR controls run with it. The EINTR injection shim is an ELF preload injected through `LD_PRELOAD`, which Darwin's loader ignores, so the control cannot run there and the case reports the missing injection marker as a failure.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S11-mtls` — a strict TLS 1.3 peer observes the configured subject; missing identity becomes `.clientIdentityRequired` on the first terminal read after WANT servicing; TLS 1.2 reports `.handshake`.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S12-abandon` — S12-abandon only: sets up the
     loopback reporting echo peer, writes a short payload and abandons it with the queued ciphertext neither
@@ -83,6 +84,14 @@
     byte, and the same-run `--ca` control verifies the loopback peer.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S15-unusable-store` — the same refusal and
     control when both variables name an existing file that holds no certificate and is no directory.
+  - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S16-fallback` — with `SSL_CERT_FILE` and
+    `SSL_CERT_DIR` unset, an inline preload shim hides the binary's compiled-in default file and redirects
+    `/etc/ssl/certs/ca-certificates.crt` to the suite CA; a session with no `caFile` completes the handshake
+    against the echo peer and reads back exactly the payload it wrote. The shim must record its load and the
+    suppression, and the redirect whenever the case passes. The case runs on Linux and Darwin: Linux injects
+    the shim with `LD_PRELOAD`, while Darwin injects it with `DYLD_INSERT_LIBRARIES` and interposes `fopen`
+    through `__DATA,__interpose`, binding the plain `_fopen` symbol OpenSSL imports and calling the displaced
+    implementation directly.
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh` — C1–C8, the bridge contracts and their same-run
     positive controls.
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh --valgrind` — the bridge run under memcheck plus the
@@ -153,19 +162,31 @@
 - `S14-opt-out` — the default `postHandshakeAuth` ClientHello omits the post-handshake extension and the
   peer's supported request API reports exactly `SSL_R_EXTENSION_NOT_RECEIVED`. The same invocation's enabled
   control has the extension present, completes the request, and has the configured subject verified.
-- `S15-env-file` — `SSL_CERT_FILE` names the suite CA; a session with no `caFile` completes against the echo
-  peer, so the environment still selects the platform store and no fallback bundle replaces it.
-- `S15-env-dir` — `SSL_CERT_DIR` is `<absent>:<hashed dir>`, the hashed directory holding only the suite CA
-  under its subject-hash name; a session with no `caFile` completes against the echo peer.
+- `S15-env-file` — control: `SSL_CERT_FILE` names the suite CA; a session with no `caFile` completes against the
+  echo peer, so the environment still selects the platform store and no fallback bundle replaces it. It passes
+  on the pre-fallback behavior too and does not establish the advertised fallback.
+- `S15-env-dir` — control: `SSL_CERT_DIR` is `<absent>:<hashed dir>`, the hashed directory holding only the
+  suite CA under its subject-hash name; a session with no `caFile` completes against the echo peer. It passes
+  on the pre-fallback behavior too and does not establish the advertised fallback.
 - `S15-no-store` — `SSL_CERT_FILE` and `SSL_CERT_DIR` name paths the driver proved absent. A session with no
   `caFile` is refused as `setup` when it is created; on the bridge before the platform-store probe the
   session was created and every peer was then refused as `untrustedCa`. The same-run control adds `--ca` and
   completes against the same peer.
 - `S15-unusable-store` — `SSL_CERT_FILE` and `SSL_CERT_DIR` both name one existing file that holds no
   certificate. Existence alone is not a store, so the outcome and the control are those of `S15-no-store`.
-- Not covered by the suite: the distribution-bundle fallback, and one variable set while the other location
-  keeps its compiled-in default. Both depend on what exists at the linked OpenSSL's compiled-in paths, which no
-  environment variable changes. The suite does not cover the elevated-privilege rule either.
+- `S16-fallback` — with `SSL_CERT_FILE` and `SSL_CERT_DIR` unset and the binary's compiled-in default file
+  suppressed, the driver redirects `/etc/ssl/certs/ca-certificates.crt`, the first platform candidate and the
+  NixOS system bundle path, to the suite CA. A session with no `caFile` completes the handshake against the
+  echo peer and reads back exactly the payload it wrote, so the only anchor that can verify that peer is the
+  redirected bundle. The shim records its load, the suppression, and the redirect, so a pass without the
+  fallback is a harness problem. The case runs on Linux and Darwin. Linux injects the shim as an ELF preload
+  with `LD_PRELOAD`; Darwin injects it with `DYLD_INSERT_LIBRARIES` and interposes `fopen` through the
+  `__DATA,__interpose` section, binding the plain `_fopen` symbol OpenSSL imports and calling the displaced
+  implementation directly. A host that is neither Linux nor Darwin does not run the case.
+- Not covered by the suite: one variable set while the other location keeps its compiled-in default, the
+  elevated-privilege rule, and a failure to allocate while the directory list is probed; the first two depend on
+  the linked OpenSSL's compiled-in paths and on privileges no case changes, and the third needs an allocation
+  failure the suite does not force.
 - `FC1` — not shipped: C5 preflight and trust-anchor path classification.
 - `FC2` — not shipped: Valgrind missing, malformed, duplicate, and valid count controls.
 - `FC3` — not shipped: successful-child stderr suppression.

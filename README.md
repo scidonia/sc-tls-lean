@@ -9,6 +9,8 @@ Non-goals: **no socket**, **no runtime**, and **no pump**. The library never ope
 a socket, imports no concurrency runtime, and contains no loop that pumps a session; each runtime's
 pump belongs to that runtime.
 
+OpenSSL 3.0.0 or later is required; the bridge refuses to compile against an older OpenSSL.
+
 ## Platform trust store
 
 A session verifies against the platform's trust store, plus `Tls.Config.caFile` when one is given. The platform
@@ -17,10 +19,12 @@ store is a CA file and a CA directory, each found separately:
 1. The file is `SSL_CERT_FILE` when set, otherwise `OPENSSLDIR/cert.pem` as compiled into the linked OpenSSL.
 2. The directory is `SSL_CERT_DIR` when set, otherwise `OPENSSLDIR/certs`. `SSL_CERT_DIR` may list several
    directories separated by `:`, each in OpenSSL's hashed layout.
-3. When neither variable is set and the compiled-in file yields no certificate, the first of these bundles that
-   yields one is added. They are the files Go's `crypto/x509` probes on Linux
+3. When neither trust override is in effect (`SSL_CERT_FILE` and `SSL_CERT_DIR` unset, or ignored because the
+   process runs with elevated privileges) and the compiled-in file yields no certificate, the first of these
+   bundles that yields one is added. They are the files Go's `crypto/x509` probes on Linux
    ([`certFiles` in `root_linux.go`](https://github.com/golang/go/blob/go1.27.3/src/crypto/x509/root_linux.go#L9-L17)):
-   `/etc/ssl/certs/ca-certificates.crt` (Debian, Ubuntu), `/etc/pki/tls/certs/ca-bundle.crt` (Fedora, RHEL 6),
+   `/etc/ssl/certs/ca-certificates.crt` (Debian, Ubuntu, Gentoo, NixOS),
+   `/etc/pki/tls/certs/ca-bundle.crt` (Fedora, RHEL 6),
    `/etc/ssl/ca-bundle.pem` (openSUSE), `/etc/pki/tls/cacert.pem` (OpenELEC),
    `/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem` (CentOS, RHEL 7), and `/etc/ssl/cert.pem` (Alpine,
    macOS).
@@ -31,13 +35,16 @@ OpenSSL was built: a `/nix/store` path on Linux, Homebrew's prefix on macOS. Wit
 deployed to a host without that path trusts no roots at all.
 
 When the file yields no certificate, no directory exists, and there is no `caFile`, creating the session is
-refused as `.setup`, rather than refusing every peer as `.untrustedCa` during the handshake. A directory that
-exists but holds no certificates is not detected, so in that case the session is created and every peer is
-refused.
+refused as `.setup`, rather than refusing every peer as `.untrustedCa` during the handshake. This is a breaking
+change for eager consumers: a host with no usable store now fails at `Session.new` instead of at the first
+handshake, so callers that create sessions eagerly must handle the `.setup` refusal or supply a `caFile`. A
+directory that exists but holds no certificates is not detected, so in that case the session is created and
+every peer is refused.
 
 Setting only one variable leaves the other location at its compiled-in default; set both to pin the roots a
 deployment uses. As in OpenSSL, both variables are ignored in a process running with elevated privileges, such as
-a setuid program.
+a setuid program: an elevated process therefore has neither trust override in effect, and step 3's fallback
+applies to it exactly as it does when neither variable is set.
 
 ## Client identity
 
