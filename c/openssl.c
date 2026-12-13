@@ -7,10 +7,11 @@
   socket, reads one, waits on one, or calls back into Lean. The only Lean symbols it touches are the runtime's
   value constructors, because the result of each call is a Lean value.
 
-  Verification has no off switch. A session loads the platform's trust store and, when the caller supplies one,
-  adds the caller's certificate-authority file to that same store. A supplied path where no file exists names no
-  anchor and is refused as `setup`, while a file that exists but cannot be read or loaded is refused as
-  `caFile`; either refusal happens before any handshake byte is produced. A session requires a peer certificate,
+  Verification has no off switch. A session loads the platform's trust store, described under "The platform trust
+  store" below, and, when the caller supplies one, adds the caller's certificate-authority file to that
+  same store. A supplied path where no file exists names no anchor and is refused as `setup`, while a file that
+  exists but cannot be read or loaded is refused as `caFile`; either refusal happens before any handshake byte is
+  produced. A session requires a peer certificate,
   requires TLS 1.2 or later, and pins the configured name as the verification identity: an IP literal is compared
   as an address and is sent without SNI, and a host name is compared as a host name and also sent as SNI. A
   completed handshake is therefore the only way `sctls_handshake` reports `complete`, and a refusal is reported
@@ -116,6 +117,10 @@ clean.
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+
+#if OPENSSL_VERSION_NUMBER < 0x30000000L
+#error "sc-tls requires OpenSSL 3.0.0 or later"
+#endif
 
 /* Largest buffer handed to one `SSL_read`/`SSL_write`/BIO transfer, because the OpenSSL entry points take an
    `int` length. */
@@ -503,6 +508,129 @@ static int sctls_bytes_have_nul(const char *content, size_t length) {
   return memchr(content, '\0', length) != NULL;
 }
 
+/*! ## The platform trust store
+
+OpenSSL's default locations are compiled into the library as `OPENSSLDIR/cert.pem` and `OPENSSLDIR/certs`,
+where `OPENSSLDIR` is wherever that OpenSSL was built. An executable that links a relocated OpenSSL therefore
+looks for its roots on the build machine: the static OpenSSL a Lean toolchain ships is built under a
+`/nix/store` path on Linux and under Homebrew's prefix on macOS, so a binary deployed to a host without that
+path trusts nothing. `SSL_CTX_set_default_verify_paths` only installs the lookups: it also reports success when
+none of its locations could be loaded, so its result cannot say whether a store was found.
+
+The bridge therefore decides that itself. OpenSSL resolves the file and the directory separately:
+`SSL_CERT_FILE` replaces only the compiled-in file and `SSL_CERT_DIR` only the compiled-in directory, and a
+process running with elevated privileges ignores both. The file counts as a store when it yielded a
+certificate, so a missing, unreadable, or malformed file does not, nor does one holding only revocation lists.
+The directory counts when it exists as a directory. OpenSSL reads its entries only while verifying a peer, so an
+empty one counts too: without a caller's file that session is created and then refuses every peer as
+`untrustedCa`.
+
+When neither trust override is in effect — both `sctls_trust_env` values are null, which includes an elevated
+process that ignores them — and the compiled-in file yielded no certificate, the bundles in
+`sctls_platform_ca_files` are loaded in order until one yields a certificate, and the compiled-in directory stays
+in effect beside it.
+
+Documentation for SSL_CERT_DIR, SSL_CERT_FILE: https://docs.openssl.org/master/man7/openssl-env/#description */
+
+/* The CA bundle locations of the common distributions: Go's `crypto/x509` list for Linux, in its order,
+   https://github.com/golang/go/blob/go1.27.3/src/crypto/x509/root_linux.go#L9-L17 (`certFiles`). The
+   first that yields a certificate is used. The last entry is also where macOS and OpenBSD keep their system
+   bundle. */
+static const char *const sctls_platform_ca_files[] = {
+    "/etc/ssl/certs/ca-certificates.crt",                /* Debian, Ubuntu, Gentoo, NixOS */
+    "/etc/pki/tls/certs/ca-bundle.crt",                  /* Fedora, RHEL 6 */
+    "/etc/ssl/ca-bundle.pem",                            /* openSUSE */
+    "/etc/pki/tls/cacert.pem",                           /* OpenELEC */
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", /* CentOS, RHEL 7 */
+    "/etc/ssl/cert.pem",                                 /* Alpine, macOS, OpenBSD */
+};
+
+/* The value of an environment variable OpenSSL reads for its trust locations, or NULL where OpenSSL would
+   ignore it because the process runs with elevated privileges. */
+static const char *sctls_trust_env(const char *name) {
+  return OPENSSL_issetugid() ? NULL : getenv(name);
+}
+
+/* Whether the context's store holds a certificate. File locations are read when they are added and directory
+   locations only during verification, so before a handshake this reports whether a file yielded
+   a certificate. */
+static int sctls_store_has_certificate(SSL_CTX *ctx) {
+  STACK_OF(X509) *certificates = X509_STORE_get1_all_certs(SSL_CTX_get_cert_store(ctx));
+  int found = sk_X509_num(certificates) > 0;
+  sk_X509_pop_free(certificates, X509_free);
+  return found;
+}
+
+/* Whether a directory exists at the path. */
+static int sctls_is_directory(const char *path) {
+  struct stat probe;
+  return stat(path, &probe) == 0 && S_ISDIR(probe.st_mode);
+}
+
+/* Whether any entry of a colon-separated directory list, the form `SSL_CERT_DIR` takes, is a directory.
+   Returns 1 when one is a directory, 0 when none is, and -1 when an entry cannot be copied because its
+   allocation failed; the caller reports that as an allocation refusal rather than as an absent directory. */
+static int sctls_dir_list_present(const char *list) {
+  const char *start = list;
+  for (;;) {
+    const char *end = strchr(start, ':');
+    size_t length = end == NULL ? strlen(start) : (size_t)(end - start);
+    char *entry = malloc(length + 1);
+    if (entry == NULL) {
+      return -1;
+    }
+    memcpy(entry, start, length);
+    entry[length] = '\0';
+    int present = sctls_is_directory(entry);
+    free(entry);
+    if (present) {
+      return 1;
+    }
+    if (end == NULL) {
+      return 0;
+    }
+    start = end + 1;
+  }
+}
+
+/* Load the platform roots into `ctx`. Returns 1 when a store is present by the rules above, 0 when the host has
+   none, and -1 when the directory probe cannot allocate an entry, so the caller can refuse a session that would
+   have nothing to verify against and can report that allocation failure instead of treating it as absence. A 1
+   that rests on a directory alone does not promise that the directory holds a certificate. */
+static int sctls_load_platform_roots(SSL_CTX *ctx) {
+  if (SSL_CTX_set_default_verify_paths(ctx) != 1) {
+    return 0;
+  }
+  const char *env_file = sctls_trust_env(X509_get_default_cert_file_env()); /* SSL_CERT_FILE */
+  const char *env_dir = sctls_trust_env(X509_get_default_cert_dir_env());   /* SSL_CERT_DIR */
+  int found = sctls_store_has_certificate(ctx);
+
+  if (!found && env_file == NULL && env_dir == NULL) {
+    /* We did not find a certificate, and neither trust override is in effect: both effective values are null,
+       including when an elevated process makes OpenSSL ignore the variables. So check each of the well-known
+       locations as defined in sctls_platform_ca_files.
+
+       (If an override is in effect, we don't want to go guessing other locations!) */
+    size_t count = sizeof sctls_platform_ca_files / sizeof sctls_platform_ca_files[0];
+    for (size_t i = 0; !found && i < count; i++) {
+      /* The load also succeeds for a file holding only revocation lists, so ask the store, not the result. */
+      found = SSL_CTX_load_verify_locations(ctx, sctls_platform_ca_files[i], NULL) == 1 &&
+              sctls_store_has_certificate(ctx);
+    }
+  }
+
+  /* Probing leaves errors in OpenSSL's queue for every bundle that did not load. Those are expected, so drop
+     them before later code reads the queue to classify a real failure. */
+  ERR_clear_error();
+
+  if (found) {
+    return 1;
+  }
+  /* OpenSSL reads a CA directory only during the handshake, so it never shows up in `found`; the most we can
+     check here is that the directory OpenSSL will use exists. */
+  return sctls_dir_list_present(env_dir != NULL ? env_dir : X509_get_default_cert_dir());
+}
+
 /*! ## Open one session
 
 The platform trust store is loaded first and the caller's certificate-authority file is added to it, so a private
@@ -585,10 +713,15 @@ LEAN_EXPORT lean_object *sctls_new(b_lean_obj_arg host_obj, b_lean_obj_arg ca_ob
   SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
   SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
-  /* The platform roots are the default anchor. A host whose store cannot be loaded may still be reached through
-     an explicit file, which then stands alone; with neither, the session has nothing to verify against and is
-     refused before the handshake instead of proceeding unverified. */
-  int defaults_loaded = SSL_CTX_set_default_verify_paths(ctx) == 1;
+  /* The platform roots are the default anchor, including the distribution-bundle fallback above. A caller's file
+     is added to that store, so it extends the platform roots and is the only anchor when the host has none; with
+     neither, the session has nothing to verify against and is refused before the handshake instead of failing
+     every peer as `untrustedCa`. */
+  int defaults_loaded = sctls_load_platform_roots(ctx);
+  if (defaults_loaded < 0) {
+    failure = SCTLS_ERROR_ALLOCATION;
+    goto fail;
+  }
   if (ca_file != NULL) {
     /* Whether a file exists at the named path is a configuration question, while whether a file that does exist
        can be read is a trust-store question. Probing the path keeps those classifications apart: a path with no

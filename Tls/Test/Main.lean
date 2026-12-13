@@ -94,6 +94,17 @@
     S14-opt-out   the default ClientHello omits the post-handshake extension and the peer's request API
                   reports `SSL_R_EXTENSION_NOT_RECEIVED`, while an enabled same-run control advertises the
                   extension, completes the request, and has its subject verified
+    S15-env-file  with `SSL_CERT_FILE` naming the suite CA, a session with no `caFile` verifies the peer
+    S15-env-dir   with `SSL_CERT_DIR` listing an absent directory and then a hashed directory holding the suite
+                  CA, a session with no `caFile` verifies the peer
+    S15-no-store  with `SSL_CERT_FILE` and `SSL_CERT_DIR` naming absent paths, a session with no `caFile` is
+                  refused as `setup` before the handshake, while the same-run `--ca` control verifies the peer
+    S15-unusable-store
+                  the same refusal and control when both variables name an existing file that holds no
+                  certificate and is no directory
+    S16-fallback  with both store variables unset and the binary's compiled-in default file suppressed, a
+                  session with no `caFile` verifies the loopback peer through the distribution bundle and
+                  reads back the exact payload it sent
 
   Each peer-specific refusal is paired with an affirmative control that differs from it in exactly one input,
   inside the same driver run: `C2-trusted` for `C2` (only client trust changes), `C3-name-match` for `C3` (only
@@ -2378,6 +2389,112 @@ private def caseS14OptOut (options : Options) : IO CaseResult := do
   else
     return .fail (joinReasons reasons)
 
+/-! ## Platform trust store cases
+
+The driver chooses the platform store through `SSL_CERT_FILE` and `SSL_CERT_DIR`, the variables OpenSSL reads,
+and starts the echo peer with a leaf the suite CA issued. A session here sets no `caFile` unless a case says so,
+so the platform store alone decides whether the peer verifies. Each case first checks the environment it was
+given, so a driver that forgot to set it cannot produce a pass. -/
+
+/-- A handshake to the peer with no `caFile`, or with `ca` when given, through the public session. -/
+private def sessionHandshakeWith (peer : Peer) (ca : Option String) : IO (Except String Unit) := do
+  match ← Tls.Session.new { host := fixtureHost, caFile := ca } with
+  | .error error => return .error s!"setup was refused with {describeSessionError error}"
+  | .ok session =>
+      try
+        match ← pumpSessionHandshake session peer false pumpFuel with
+        | .complete => return .ok ()
+        | .refused error => return .error s!"the handshake was refused with {describeSessionError error}"
+        | .stuck reason => return .error reason
+      finally
+        Tls.Session.free session
+
+/-- S15-env-store: the platform store named by the environment verifies the peer with no `caFile`. The driver
+    passes `SSL_CERT_FILE` or `SSL_CERT_DIR` naming the suite CA; the case requires one of them to be set, so the
+    pass cannot come from a fallback bundle, which never holds the suite CA. -/
+private def caseS15EnvStore (options : Options) : IO CaseResult := do
+  let file ← IO.getEnv "SSL_CERT_FILE"
+  let dir ← IO.getEnv "SSL_CERT_DIR"
+  if file.isNone && dir.isNone then
+    return .fail "the driver set neither SSL_CERT_FILE nor SSL_CERT_DIR"
+  withPeer options fun peer => do
+    match ← sessionHandshakeWith peer none with
+    | .ok () => return .pass
+    | .error reason => return .fail s!"with no caFile: {reason}"
+
+/-- S15-no-store and S15-unusable-store: `SSL_CERT_FILE` and `SSL_CERT_DIR` name no usable store, either because
+    nothing exists at the paths or, with `pathsExist`, because both name a file that holds no certificate and is
+    no directory. A session with no `caFile` is refused as `setup` before any handshake byte, instead of being
+    created and then refusing every peer as `untrustedCa`; the same-run control adds `--ca` and completes
+    against the same peer, because an explicit file stands alone. -/
+private def caseS15NoStore (options : Options) (pathsExist : Bool) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"] do
+    let some value ← IO.getEnv name
+      | return .fail s!"the driver did not set {name}"
+    if (← (System.FilePath.mk value).pathExists) != pathsExist then
+      return .fail s!"{name}={value}: the case needs a path that {if pathsExist then "exists" else "is absent"}"
+  let mut reasons : List String := []
+  match ← Tls.Session.new { host := fixtureHost } with
+  | .error .setup => pure ()
+  | .error error =>
+      let observed := describeSessionError error
+      reasons := reasons ++ [s!"with no store and no caFile, setup refused with {observed}, expected setup"]
+  | .ok session => do
+      Tls.Session.free session
+      reasons := reasons ++ ["with no store and no caFile, setup created a session"]
+  let control ← withPeer options fun peer => do
+    match ← sessionHandshakeWith peer (some ca) with
+    | .ok () => return .pass
+    | .error reason => return .fail s!"the --ca control: {reason}"
+  if !control.ok then
+    reasons := reasons ++ [control.detail]
+  if reasons.isEmpty then
+    return .pass
+  else
+    return .fail (joinReasons reasons)
+
+/-- S16-fallback: with `SSL_CERT_FILE` and `SSL_CERT_DIR` unset and the binary's compiled-in default file
+    suppressed, the distribution bundle is the only file store OpenSSL can add. The driver redirects the bundle
+    path to the suite CA and records that it did, so a completed handshake is a verified one through that
+    fallback. The payload the caller writes is echoed byte for byte, binding the peer's response to the exact
+    input. -/
+private def caseS16Fallback (options : Options) : IO CaseResult := do
+  for name in ["SSL_CERT_FILE", "SSL_CERT_DIR"] do
+    if (← IO.getEnv name).isSome then
+      return .fail s!"the driver left {name} set"
+  withPeer options fun peer => do
+    match ← Tls.Session.new { host := fixtureHost } with
+    | .error error => return .fail s!"setup was refused with {describeSessionError error}"
+    | .ok session =>
+        try
+          match ← pumpSessionHandshake session peer false pumpFuel with
+          | .refused error => return .fail s!"the handshake was refused with {describeSessionError error}"
+          | .stuck reason => return .fail reason
+          | .complete =>
+              match ← writeSessionAll session peer orderedPayload 0 none pumpFuel with
+              | .error reason => return .fail reason
+              | .ok none => return .fail "the write accepted no bytes"
+              | .ok (some _) =>
+                  match ← Tls.Session.shutdown session with
+                  | .queued => do
+                      drainSessionOutput session peer pumpFuel
+                      let (received, stop) ← readSessionToEnd session peer false ByteArray.empty pumpFuel
+                      match stop with
+                      | .clean =>
+                          if received.toList == orderedPayload.toList then
+                            return .pass
+                          else
+                            return .fail s!"the peer echoed {received.size} bytes that did not match the {orderedPayload.size}-byte payload in order"
+                      | .refused error => return .fail s!"the read was refused with {describeSessionError error}"
+                      | .stuck reason => return .fail reason
+                  | outcome =>
+                      return .fail s!"the shutdown reported {describeSessionShutdown outcome}, expected queued"
+        finally
+          Tls.Session.free session
+
 private def runCase (options : Options) : IO CaseResult := do
   if options.caseName == "C1" then
     caseVerified options fixtureHost
@@ -2455,6 +2572,14 @@ private def runCase (options : Options) : IO CaseResult := do
     caseS14NoIdentity options
   else if options.caseName == "S14-opt-out" then
     caseS14OptOut options
+  else if options.caseName == "S15-env-file" || options.caseName == "S15-env-dir" then
+    caseS15EnvStore options
+  else if options.caseName == "S15-no-store" then
+    caseS15NoStore options (pathsExist := false)
+  else if options.caseName == "S15-unusable-store" then
+    caseS15NoStore options (pathsExist := true)
+  else if options.caseName == "S16-fallback" then
+    caseS16Fallback options
   else
     return .fail s!"unknown case {options.caseName}"
 

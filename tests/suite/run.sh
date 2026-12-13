@@ -61,7 +61,9 @@ if [ "$filter_set" -eq 1 ]; then
     S11-key-check | S11-mtls | S12-abandon | \
     S13-alert | S13-buffered | S13-idle | S13-abort | S13-other-alert | \
     S13-record | S13-released | S13-abandoned | \
-    S14-after-data | S14-before-data | S14-no-identity | S14-opt-out) ;;
+    S14-after-data | S14-before-data | S14-no-identity | S14-opt-out | \
+    S15-env-file | S15-env-dir | S15-no-store | S15-unusable-store | \
+    S16-fallback) ;;
   *)
     printf 'suite: unknown case %s\n' "$filter" >&2
     exit 2
@@ -1164,6 +1166,362 @@ if [ "$filter_set" -eq 0 ] || [ "$filter" = S14-opt-out ]; then
     stop_peer
   fi
   stop_extra_peers
+fi
+
+# S15: the platform trust store. Each case runs with exactly the `SSL_CERT_FILE` and `SSL_CERT_DIR` it names
+# (`-` leaves a variable unset), and the driver's own values are restored afterwards. The hashed directory holds
+# only the suite CA under its OpenSSL subject-hash name, and the absent paths are proved absent here.
+invoke_with_store() {
+  local file=$1
+  local dir=$2
+  shift 2
+  local file_was_set=${SSL_CERT_FILE+set}
+  local file_was=${SSL_CERT_FILE-}
+  local dir_was_set=${SSL_CERT_DIR+set}
+  local dir_was=${SSL_CERT_DIR-}
+  unset SSL_CERT_FILE SSL_CERT_DIR
+  if [ "$file" != - ]; then
+    export SSL_CERT_FILE=$file
+  fi
+  if [ "$dir" != - ]; then
+    export SSL_CERT_DIR=$dir
+  fi
+  invoke_case "$@"
+  unset SSL_CERT_FILE SSL_CERT_DIR
+  if [ -n "$file_was_set" ]; then
+    export SSL_CERT_FILE=$file_was
+  fi
+  if [ -n "$dir_was_set" ]; then
+    export SSL_CERT_DIR=$dir_was
+  fi
+}
+absent_store_file="$tmp/store-absent.pem"
+absent_store_dir="$tmp/store-absent.d"
+hashed_store_dir="$tmp/store-hashed.d"
+unusable_store="$tmp/store-unusable.pem"
+if [ "$filter_set" -eq 0 ] || [ "${filter#S15-}" != "$filter" ]; then
+  if [ -e "$absent_store_file" ] || [ -e "$absent_store_dir" ]; then
+    printf 'suite: an absent trust-store path under %s already exists\n' "$tmp" >&2
+    exit 2
+  fi
+  if ! ca_hash=$(openssl x509 -hash -noout -in "$ca_cert") || [ -z "$ca_hash" ] ||
+    ! mkdir "$hashed_store_dir" || ! cp -- "$ca_cert" "$hashed_store_dir/$ca_hash.0"; then
+    printf 'suite: could not prepare the hashed trust-store directory %s\n' "$hashed_store_dir" >&2
+    exit 2
+  fi
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S15-env-file ]; then
+  if start_peer S15-env-file "$server_cert" "$server_key" --mode echo; then
+    invoke_with_store "$ca_cert" - S15-env-file --peer-port "$peer_port"
+  fi
+  stop_peer
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S15-env-dir ]; then
+  if start_peer S15-env-dir "$server_cert" "$server_key" --mode echo; then
+    invoke_with_store - "$absent_store_dir:$hashed_store_dir" S15-env-dir --peer-port "$peer_port"
+  fi
+  stop_peer
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S15-no-store ]; then
+  if start_peer S15-no-store "$server_cert" "$server_key" --mode echo; then
+    invoke_with_store "$absent_store_file" "$absent_store_dir" S15-no-store --ca "$ca_cert" \
+      --peer-port "$peer_port"
+  fi
+  stop_peer
+fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S15-unusable-store ]; then
+  printf 'not a PEM certificate\n' >"$unusable_store"
+  if start_peer S15-unusable-store "$server_cert" "$server_key" --mode echo; then
+    invoke_with_store "$unusable_store" "$unusable_store" S15-unusable-store --ca "$ca_cert" \
+      --peer-port "$peer_port"
+  fi
+  stop_peer
+fi
+
+# S16 runs the case with neither store variable set, as the fallback requires, and with the trust shim injected
+# by the platform's loader: `LD_PRELOAD` on Linux and `DYLD_INSERT_LIBRARIES` on Darwin. The shim hides the
+# binary's compiled-in default file and points the first distribution bundle at the suite CA, recording each
+# decision. The case process alone counts: on Linux `timeout` wraps the invocation and the shim loads into it
+# too, so every event names the process that recorded it. On Darwin the shim is a fat library, because the
+# arm64 case process and the arm64e system `timeout` each load their own slice.
+#
+# `s16_platform` and `s16_loader_var` name the host interposer and its injection variable. A host that is
+# neither Linux nor Darwin leaves `s16_platform` empty, so S16 reports a harness error rather than a skip.
+case $(uname -s) in
+Linux)
+  s16_platform=linux
+  s16_loader_var=LD_PRELOAD
+  ;;
+Darwin)
+  s16_platform=darwin
+  s16_loader_var=DYLD_INSERT_LIBRARIES
+  ;;
+*)
+  s16_platform=""
+  s16_loader_var=LD_PRELOAD
+  ;;
+esac
+
+invoke_with_trust_shim() {
+  local shim=$1
+  local marker=$2
+  local hidden=$3
+  local bundle=$4
+  local ca=$5
+  shift 5
+  local file_was_set=${SSL_CERT_FILE+set}
+  local file_was=${SSL_CERT_FILE-}
+  local dir_was_set=${SSL_CERT_DIR+set}
+  local dir_was=${SSL_CERT_DIR-}
+  local loader=$s16_loader_var
+  local loader_was_set=0
+  local loader_was=""
+  if [ -n "${!loader+set}" ]; then
+    loader_was_set=1
+    loader_was=${!loader}
+  fi
+  unset SSL_CERT_FILE SSL_CERT_DIR
+  export "$loader=$shim"
+  export SC_TRUST_MARKER=$marker SC_TRUST_HIDE_FILE=$hidden SC_TRUST_REDIRECT=$bundle SC_TRUST_CA=$ca
+  invoke_case "$@"
+  unset "$loader" SC_TRUST_MARKER SC_TRUST_HIDE_FILE SC_TRUST_REDIRECT SC_TRUST_CA
+  if [ "$loader_was_set" -eq 1 ]; then
+    export "$loader=$loader_was"
+  fi
+  if [ -n "$file_was_set" ]; then
+    export SSL_CERT_FILE=$file_was
+  fi
+  if [ -n "$dir_was_set" ]; then
+    export SSL_CERT_DIR=$dir_was
+  fi
+}
+
+# Whether the shim recorded exactly this complete event line for the case process. The whole line is matched,
+# so each assertion binds the event to its operands: the requested path for a suppression, and both the
+# requested distribution bundle and the suite CA for a redirect.
+shim_recorded() {
+  local marker=$1
+  local line=$2
+  [ -s "$marker" ] && grep -Fxq -- "$line" "$marker"
+}
+
+# S16: the binary's compiled-in OpenSSL store is where the linked OpenSSL was built, so its default file is
+# derived from that OpenSSL and hidden by the shim. The first distribution bundle in the bridge's list is
+# redirected to the suite CA, so a verified peer can only come from that fallback. Linux injects the shim with
+# `LD_PRELOAD`; Darwin injects it with `DYLD_INSERT_LIBRARIES` and interposes `fopen` through dyld's
+# `__DATA,__interpose` section. A host whose toolchain cannot build or load the shim reports a harness error.
+if [ "$filter_set" -eq 0 ] || [ "$filter" = S16-fallback ]; then
+  if [ -z "$s16_platform" ]; then
+    if [ "$filter_set" -eq 1 ]; then
+      harness_problem "S16-fallback: the case needs Linux or Darwin and this host is $(uname -s)"
+    else
+      printf 'suite: S16-fallback needs Linux or Darwin; not run on %s\n' "$(uname -s)"
+    fi
+  elif ! command -v strings >/dev/null 2>&1; then
+    harness_problem "S16-fallback: strings is not on PATH, so the compiled-in store path cannot be derived"
+  else
+    s16_shim_source="$tmp/s16-trust-shim.c"
+    s16_marker="$tmp/s16-trust-marker"
+    s16_bundle=/etc/ssl/certs/ca-certificates.crt
+    if [ "$s16_platform" = darwin ]; then
+      s16_shim_binary="$tmp/s16-trust-shim.dylib"
+    else
+      s16_shim_binary="$tmp/s16-trust-shim.so"
+    fi
+    s16_openssldir=$(strings -a "$binary" | sed -n 's/^OPENSSLDIR: "\(.*\)"$/\1/p' | head -n 1)
+    if [ -z "$s16_openssldir" ]; then
+      harness_problem "S16-fallback: $binary carries no OPENSSLDIR line to derive the compiled-in store from"
+    else
+      s16_hidden="$s16_openssldir/cert.pem"
+      cat >"$s16_shim_source" <<'S16_TRUST_SHIM'
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#else
+#define _GNU_SOURCE
+#endif
+
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
+/* Record one event as `<kind> <process> [<path> [<target>]]`, so the driver can tell which process decided
+   what. The process name comes from the executable the loader started: on Linux the shim loads into the
+   `timeout` wrapper as well as into the case itself, and on Darwin it loads into the wrapper's arm64e slice
+   and the case's arm64 slice. */
+static void s16_event(const char *kind, const char *path, const char *target) {
+  const char *marker = getenv("SC_TRUST_MARKER");
+  if (marker == NULL) {
+    return;
+  }
+  char self[4096];
+  const char *name = "unknown";
+#if defined(__APPLE__)
+  uint32_t length = (uint32_t)sizeof self;
+  if (_NSGetExecutablePath(self, &length) == 0) {
+    const char *slash = strrchr(self, '/');
+    name = slash == NULL ? self : slash + 1;
+  }
+#else
+  ssize_t length = readlink("/proc/self/exe", self, sizeof self - 1);
+  if (length > 0) {
+    self[length] = '\0';
+    const char *slash = strrchr(self, '/');
+    name = slash == NULL ? self : slash + 1;
+  }
+#endif
+  char line[768];
+  int wrote;
+  if (path == NULL) {
+    wrote = snprintf(line, sizeof line, "%s %s\n", kind, name);
+  } else if (target == NULL) {
+    wrote = snprintf(line, sizeof line, "%s %s %s\n", kind, name, path);
+  } else {
+    wrote = snprintf(line, sizeof line, "%s %s %s %s\n", kind, name, path, target);
+  }
+  if (wrote <= 0) {
+    return;
+  }
+  int fd = open(marker, O_WRONLY | O_CREAT | O_APPEND, 0600);
+  if (fd < 0) {
+    return;
+  }
+  size_t size = (size_t)wrote < sizeof line ? (size_t)wrote : sizeof line - 1;
+  ssize_t ignored = write(fd, line, size);
+  (void)ignored;
+  close(fd);
+}
+
+__attribute__((constructor)) static void s16_loaded(void) {
+  s16_event("loaded", NULL, NULL);
+}
+
+/* The path OpenSSL asked to open, mapped to what this process should actually open. A hidden path reports no
+   file, which is what a host without the compiled-in store looks like; the redirected path becomes the bundle
+   that stands in for it. */
+static const char *s16_map(const char *path, int *hide) {
+  *hide = 0;
+  if (path == NULL) {
+    return path;
+  }
+  const char *hidden = getenv("SC_TRUST_HIDE_FILE");
+  if (hidden != NULL && strcmp(path, hidden) == 0) {
+    s16_event("suppressed", path, NULL);
+    *hide = 1;
+    return NULL;
+  }
+  const char *from = getenv("SC_TRUST_REDIRECT");
+  const char *to = getenv("SC_TRUST_CA");
+  if (from != NULL && to != NULL && strcmp(path, from) == 0) {
+    s16_event("redirected", path, to);
+    return to;
+  }
+  return path;
+}
+
+#if defined(__APPLE__)
+/* Darwin has no ELF preload: dyld replaces each binding listed in the __DATA,__interpose section. The
+   replacement is a local symbol, so it cannot collide with libSystem's.
+   The SDK's `fopen` alias names `_fopen$DARWIN_EXTSN`, but OpenSSL imports the plain `_fopen` symbol, so the
+   plain symbol is the one interposed; interposing the alias would leave every library open untouched. macOS
+   exports no fopen64, so only the one symbol is interposed. */
+extern FILE *s16_system_fopen(const char *path, const char *mode) __asm("_fopen");
+
+#define S16_INTERPOSE(replacement, replacee)                                      \
+  __attribute__((used)) static struct {                                           \
+    const void *replacement;                                                      \
+    const void *replacee;                                                         \
+  } _s16_interpose_##replacee __attribute__((section("__DATA,__interpose"))) = {  \
+      (const void *)(unsigned long)&(replacement),                                \
+      (const void *)(unsigned long)&(replacee),                                   \
+  }
+
+/* dyld leaves the inserted library's own binding at the displaced implementation, so the declared symbol is
+   the one to call. dlsym(RTLD_NEXT, "fopen") is not usable here: the SDK alias and dyld's interposition of
+   libSystem's dlsym hand back another or a recursive pointer. */
+static FILE *s16_fopen(const char *path, const char *mode) {
+  int hide = 0;
+  const char *mapped = s16_map(path, &hide);
+  if (hide) {
+    errno = ENOENT;
+    return NULL;
+  }
+  return s16_system_fopen(mapped, mode);
+}
+
+S16_INTERPOSE(s16_fopen, s16_system_fopen);
+#else
+static FILE *s16_open(const char *symbol, const char *path, const char *mode) {
+  FILE *(*next)(const char *, const char *) =
+    (FILE *(*)(const char *, const char *))dlsym(RTLD_NEXT, symbol);
+  if (next == NULL) {
+    errno = ENOSYS;
+    return NULL;
+  }
+  int hide = 0;
+  const char *mapped = s16_map(path, &hide);
+  if (hide) {
+    errno = ENOENT;
+    return NULL;
+  }
+  return next(mapped, mode);
+}
+
+FILE *fopen(const char *path, const char *mode) {
+  return s16_open("fopen", path, mode);
+}
+
+FILE *fopen64(const char *path, const char *mode) {
+  return s16_open("fopen64", path, mode);
+}
+#endif
+S16_TRUST_SHIM
+      s16_shim_built=0
+      if [ "$s16_platform" = darwin ]; then
+        "${CC:-cc}" -O2 -Wall -Wextra -dynamiclib -arch arm64 -arch arm64e \
+          -o "$s16_shim_binary" "$s16_shim_source" >"$tmp/s16-trust-shim-build.log" 2>&1 &&
+          s16_shim_built=1
+      else
+        "${CC:-cc}" -O2 -Wall -Wextra -shared -fPIC \
+          -o "$s16_shim_binary" "$s16_shim_source" -ldl >"$tmp/s16-trust-shim-build.log" 2>&1 &&
+          s16_shim_built=1
+      fi
+      if [ "$s16_shim_built" -eq 0 ]; then
+        harness_problem "S16-fallback: could not build the trust shim"
+        sed 's/^/    /' "$tmp/s16-trust-shim-build.log" >&2
+      elif start_peer S16-fallback "$server_cert" "$server_key" --mode echo; then
+        s16_passed_before=$case_passed
+        rm -f "$s16_marker"
+        invoke_with_trust_shim "$s16_shim_binary" "$s16_marker" "$s16_hidden" "$s16_bundle" \
+          "$ca_cert" S16-fallback --peer-port "$peer_port"
+        if ! shim_recorded "$s16_marker" "loaded tls-contract"; then
+          harness_problem "S16-fallback: the trust shim recorded no load for tls-contract"
+        fi
+        if ! shim_recorded "$s16_marker" "suppressed tls-contract $s16_hidden"; then
+          harness_problem "S16-fallback: the trust shim did not suppress the compiled-in default file $s16_hidden"
+        fi
+        if [ "$case_passed" -gt "$s16_passed_before" ] &&
+          ! shim_recorded "$s16_marker" "redirected tls-contract $s16_bundle $ca_cert"; then
+          harness_problem "S16-fallback: the case passed without redirecting $s16_bundle to $ca_cert"
+        fi
+        if [ -s "$s16_marker" ]; then
+          printf 'suite: S16-fallback trust shim events: %s\n' \
+            "$(tr '\n' ';' <"$s16_marker" | sed 's/;$//')"
+        else
+          printf 'suite: S16-fallback trust shim recorded no events\n'
+        fi
+        stop_peer
+      fi
+    fi
+  fi
 fi
 
 # The bridge driver owns C1-C8 and their same-run positive controls; it runs unchanged as its own group. Its
