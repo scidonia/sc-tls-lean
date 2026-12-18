@@ -37,7 +37,8 @@ namespace Tls
 * `caFile`: the configured certificate-authority file could not be loaded
 * `untrustedCa`: the peer's chain did not verify to a trusted anchor
 * `hostnameMismatch`: the peer's certificate does not name the configured host
-* `protocolVersion`: the peer does not speak TLS 1.2 or later
+* `protocolVersion`: the peer does not speak the version the session requires (TLS 1.2 or later for
+  `Tls.Session`, TLS 1.3 for `Tls.Handshake`)
 * `truncated`: the transport ended without the peer's `close_notify`
 * `record`: the TLS record layer failed
 * `allocation`: native state could not be allocated

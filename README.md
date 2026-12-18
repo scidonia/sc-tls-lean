@@ -1,15 +1,16 @@
 # sc-tls
 
-A Lean 4 package that owns one OpenSSL session bridge and a runtime-free TLS session, so that any
-Lean runtime — plain blocking `IO`, a single-threaded carrier, or a thread-pool executor — can drive
-a verified TLS stream over a socket it already owns. A session performs no I/O: the caller supplies
-ciphertext to it and takes ciphertext out, and the socket stays with the caller. Verification is not
-optional; a session either completes with a verified peer or fails with the check that refused it.
-Non-goals: **no socket**, **no runtime**, and **no pump**. The library never opens, reads, or writes
-a socket, imports no concurrency runtime, and contains no loop that pumps a session; each runtime's
-pump belongs to that runtime.
+A Lean 4 package that owns one OpenSSL session bridge and two runtime-free sessions: `Tls.Session`
+drives a verified TLS record stream, and `Tls.Handshake` drives a record-free TLS 1.3 handshake
+message by message. Any Lean runtime — plain blocking `IO`, a single-threaded carrier, or a
+thread-pool executor — can drive either over bytes it already owns. A session performs no I/O: the
+caller supplies bytes to it and takes bytes out, and the transport stays with the caller.
+Verification is not optional; a session either completes with a verified peer or fails with the
+check that refused it. Non-goals: **no socket**, **no runtime**, and **no pump**. The library never
+opens, reads, or writes a socket, imports no concurrency runtime, and contains no loop that pumps a
+session; each runtime's pump belongs to that runtime.
 
-OpenSSL 3.0.0 or later is required; the bridge refuses to compile against an older OpenSSL.
+OpenSSL 3.5.0 or later is required; the bridge refuses to compile against an older OpenSSL.
 
 ## Platform trust store
 
@@ -36,8 +37,9 @@ deployed to a host without that path trusts no roots at all.
 
 When the file yields no certificate, no directory exists, and there is no `caFile`, creating the session is
 refused as `.setup`, rather than refusing every peer as `.untrustedCa` during the handshake. This is a breaking
-change for eager consumers: a host with no usable store now fails at `Session.new` instead of at the first
-handshake, so callers that create sessions eagerly must handle the `.setup` refusal or supply a `caFile`. A
+change for eager consumers: a host with no usable store now fails at session creation (`Session.new` or
+`Tls.Handshake.new`) instead of at the first handshake, so callers that create sessions eagerly must handle the
+`.setup` refusal or supply a `caFile`. A
 directory that exists but holds no certificates is not detected, so in that case the session is created and
 every peer is refused.
 
@@ -57,4 +59,87 @@ The bridge loads the pair and checks that the private key matches the certificat
 Against a strict TLS 1.3 peer, a valid identity completes mutual TLS and the peer observes the configured certificate subject. Without an identity, the handshake can complete before the peer's `certificate_required` alert is returned as `.clientIdentityRequired` on the first terminal `read` result after any `wantRead` or `wantWrite` results. For TLS 1.2, a missing client certificate is reported as `.handshake` because the protocol does not distinguish that failure.
 
 Post-handshake authentication is opt-in. `Tls.Config.postHandshakeAuth` defaults to `false`, which leaves the TLS 1.3 `post_handshake_auth` extension out of the ClientHello; a peer that still calls its post-handshake request API fails on its own side before anything is sent. Set it to `true` to advertise the extension, after which a TLS 1.3 peer may request a client identity after the handshake, either before any application data or after it has received the client's request. A session with a configured identity answers the request through the read path and queues the answer as output; a session without an identity reports the peer's `certificate_required` alert as `.clientIdentityRequired` from that `read`. Because the answer is queued rather than sent, drain `takeOutput` after every `read`, including one that reports `wantRead`, before waiting for the peer. The flag has no effect on TLS 1.2, which has no post-handshake authentication.
+
+## Record-free TLS 1.3 handshake session
+
+`Tls.Handshake` drives a TLS 1.3 handshake without a TLS record layer, for a transport that moves
+handshake message bytes itself. Like `Tls.Session`, it owns no socket, memory BIO, or application
+plaintext, imports no concurrency runtime, and performs no I/O. Both roles require TLS 1.3.
+
+`Tls.Handshake.Config` wraps the shared `Tls.Config` and adds:
+
+```lean
+structure Config where
+  tls : Tls.Config
+  role : Role := .client
+  cipherSuites : Array CipherSuite := #[.aes128GcmSha256, .chacha20Poly1305Sha256]
+  extensionPayload : ByteArray := ByteArray.empty
+  serverCertFile : Option String := none
+  serverKeyFile : Option String := none
+```
+
+`Role` is `.client` or `.server`; `CipherSuite` is `.aes128GcmSha256`,
+`.chacha20Poly1305Sha256`, or `.aes256GcmSha384`.
+
+- For `.client`, `tls.host` is the verified peer name, `tls.caFile` extends the platform trust store,
+  `tls.clientCertFile` and `tls.clientKeyFile` are the optional local identity pair,
+  `tls.alpn` is the offered protocol list and must be nonempty, and `tls.postHandshakeAuth` opts into
+  post-handshake authentication. The server identity fields must be `none`.
+- For `.server`, `serverCertFile` and `serverKeyFile` are the required local certificate and key
+  pair, `tls.caFile` extends the same platform trust store used to verify the client certificate
+  fail-closed, `tls.alpn` is the supported protocol list in preference order and must be nonempty,
+  and the server selects the first configured entry the client offered. `tls.host` and
+  `tls.postHandshakeAuth` are ignored, and the client identity fields (`tls.clientCertFile`,
+  `tls.clientKeyFile`) must be `none`.
+- The roles are credential-exclusive: supplying the other role's credential fields is refused as
+  `.refused .setup none`. Both roles require a nonempty `cipherSuites` list, defaulting to
+  AES-128-GCM-SHA256 then CHACHA20-POLY1305-SHA256; an empty list is refused `.setup`. Configuration
+  validation, trust-store, `caFile`, identity-pair loading, and key checking follow the same
+  `Tls.Config` policy as `Tls.Session`; server identity load or match failures return
+  `.serverCertificate`, `.serverKey`, or `.serverKeyCheck`.
+
+A session is opened by `Tls.Handshake.new (cfg : Config) : IO (Except Error Session)`.
+`Tls.Handshake.feed (s : Session) (phase : Phase) (bytes : ByteArray) : IO (Except Error Unit)`
+hands received handshake message bytes to `s`, `Tls.Handshake.drive (s : Session) : IO (Except Error Unit)`
+advances the handshake without blocking, `Tls.Handshake.drain (s : Session) : IO (Array Event)` copies
+and clears queued events, `Tls.Handshake.abort (s : Session) : IO Unit` discards queued events and
+input and makes further protocol calls fail, and `Tls.Handshake.free (s : Session) : IO Unit` is the
+only and idempotent native release, valid after `abort` or a terminal refusal. Calls on a released
+session fail with an `IO.Error` naming the operation.
+
+`Phase` names the four TLS phases: `plaintext`, `early`, `handshake`, and `application`. 0-RTT early
+secrets are not implemented: feeding `early` or a phase other than the one the handshake currently
+expects is refused as `.refused .handshake none` without queueing bytes or ending the session.
+Outbound bytes are `Event.output` chunks tagged with their TLS phase; each chunk is a handshake
+message fragment with no TLS record header, and outbound phases are nondecreasing in TLS order.
+
+`Event.secret` carries each per-direction traffic secret as it is established, with its TLS phase,
+TLS-named `Direction` (`clientToServer` or `serverToClient`), the negotiated `CipherSuite`, and raw
+secret bytes. Handshake and application secrets are exported for both directions; secret length
+follows the suite's hash (32 bytes for SHA-256 suites, 48 bytes for SHA-384).
+
+`Event.complete` is queued once, only after the peer authenticated and the negotiated ALPN and
+cipher suite were checked. It carries the negotiated ALPN `String`, the negotiated `CipherSuite`,
+and the peer's opaque extension-0x39 payload as `Option ByteArray`: `none` when the peer sent no
+such extension, `some bytes` when it did, including `some #[]` for a present-but-empty payload. The
+payload is never interpreted and never exposed before authenticated completion. In both roles a peer
+that selects no ALPN protocol, or a protocol outside the configured list, is refused as
+`.refused .handshake` and emits no `Event.complete`. `Config.extensionPayload` is sent as the
+extension's opaque bytes before completion; an empty local payload presents a zero-length extension,
+because OpenSSL's TLS 1.3 handshake layer carries that extension for every session.
+NewSessionTicket and resumption are suppressed and expose no event or state.
+
+`Tls.Handshake.Error` reuses `Tls.Error` for configuration, verification, and handshake refusals and
+pairs each refusal with the last outbound TLS alert code OpenSSL attempted to send, if any:
+`refused (error : Tls.Error) (alert : Option UInt8)`. Server identity load or match failures are
+`.serverCertificate`, `.serverKey`, and `.serverKeyCheck`; a server refusing a client that omitted
+the required client certificate is `.peerCertificateRequired alert`; and an incoming application-phase
+TLS 1.3 KeyUpdate is the distinct terminal `.keyUpdate` error (with `alert? = none`), detected by
+per-phase handshake-message framing across arbitrary feed chunk boundaries. `Error.alert?` reports
+the carried alert or `none`. Alert bytes never appear in drained handshake output, and a refusal
+queues no `Event.complete`.
+
+After `abort` or a terminal error, `feed` and `drive` fail with an `IO.Error` naming the operation;
+`drain` after `abort` returns an empty array and after a terminal error returns only events queued
+before it; `free` remains callable and idempotent. One caller serializes calls per session.
 

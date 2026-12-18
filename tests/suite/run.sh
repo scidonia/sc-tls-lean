@@ -8,7 +8,7 @@
 # Every case runs even when an earlier one failed.
 #
 # Usage:
-#   tests/suite/run.sh                    the full suite and the bridge group
+#   tests/suite/run.sh                    the full suite, the bridge group, and the handshake group
 #   tests/suite/run.sh --case S9-session  only the named suite case, with its loopback peer
 #
 # Exit status: 0 every selected case (and the bridge group, when run) passed; 1 a case failed; 2 the harness
@@ -29,6 +29,7 @@ root=$(CDPATH='' cd -- "$here/../.." && pwd) || {
 binary="$root/.lake/build/bin/tls-contract"
 peer_source="$root/fixtures/bridge/peer.c"
 bridge_runner="$root/tests/bridge/run.sh"
+handshake_runner="$root/tests/handshake/run.sh"
 
 filter=""
 filter_set=0
@@ -92,6 +93,10 @@ if [ ! -f "$peer_source" ]; then
 fi
 if [ ! -f "$bridge_runner" ]; then
   printf 'suite: the bridge driver %s is missing\n' "$bridge_runner" >&2
+  exit 2
+fi
+if [ ! -f "$handshake_runner" ]; then
+  printf 'suite: the handshake driver %s is missing\n' "$handshake_runner" >&2
   exit 2
 fi
 
@@ -1541,12 +1546,29 @@ if [ "$filter_set" -eq 0 ]; then
   fi
 fi
 
+# The handshake runner owns the record-free handshake contract cases H1-H8, H10-H16, H18-H31; it runs as its own group,
+# whose exit status distinguishes a case failure from a harness failure.
+if [ "$filter_set" -eq 0 ]; then
+  handshake_status=0
+  if bash "$handshake_runner"; then
+    handshake_label=passed
+  else
+    handshake_status=$?
+    if [ "$handshake_status" -eq 1 ]; then
+      handshake_label=failed
+    else
+      handshake_label="could not run"
+      harness_errors=$((harness_errors + 1))
+    fi
+  fi
+fi
+
 if [ "$filter_set" -eq 1 ]; then
   printf 'suite: %d case(s), %d passed, %d failed, %d harness error(s); filtered case %s\n' \
     "$cases" "$case_passed" "$case_failed" "$harness_errors" "$filter"
 else
-  printf 'suite: %d case(s), %d passed, %d failed, %d harness error(s); bridge group %s\n' \
-    "$cases" "$case_passed" "$case_failed" "$harness_errors" "$bridge_label"
+  printf 'suite: %d case(s), %d passed, %d failed, %d harness error(s); bridge group %s; handshake group %s\n' \
+    "$cases" "$case_passed" "$case_failed" "$harness_errors" "$bridge_label" "$handshake_label"
 fi
 
 if [ "$harness_errors" -gt 0 ]; then
@@ -1559,6 +1581,9 @@ if [ "$filter_set" -eq 1 ]; then
   exit 0
 fi
 if [ "$bridge_label" != passed ]; then
+  exit 1
+fi
+if [ "$handshake_label" != passed ]; then
   exit 1
 fi
 exit 0

@@ -1,38 +1,47 @@
 /*
   The OpenSSL session bridge for `sc-tls`.
 
-  This file is a buffer bridge and nothing else. Each session is one OpenSSL client object over a pair of
-  memory BIOs: the caller feeds received ciphertext with `sctls_feed`, reads plaintext with `sctls_read`, and
-  sends whatever `sctls_take_output` reports as the session's outbound ciphertext. No function here opens a
-  socket, reads one, waits on one, or calls back into Lean. The only Lean symbols it touches are the runtime's
-  value constructors, because the result of each call is a Lean value.
+  This file is a buffer bridge and nothing else. Each record-stream session is one OpenSSL client object over a
+  pair of memory BIOs: the caller feeds received ciphertext with `sctls_feed`, reads plaintext with `sctls_read`,
+  and sends whatever `sctls_take_output` reports as the session's outbound ciphertext. The handshake section
+  below adds record-free TLS 1.3 handshake sessions (`sctls_hs_*`) over OpenSSL's QUIC-TLS callbacks: the caller
+  feeds handshake message bytes by TLS phase, drives the handshake, and drains phase-tagged handshake message
+  chunks, per-direction traffic secrets, and the authenticated completion event. No function here opens a socket,
+  reads one, waits on one, or calls back into Lean. The only Lean symbols it touches are the runtime's value
+  constructors, because the result of each call is a Lean value.
 
   Verification has no off switch. A session loads the platform's trust store, described under "The platform trust
   store" below, and, when the caller supplies one, adds the caller's certificate-authority file to that
   same store. A supplied path where no file exists names no anchor and is refused as `setup`, while a file that
   exists but cannot be read or loaded is refused as `caFile`; either refusal happens before any handshake byte is
-  produced. A session requires a peer certificate,
-  requires TLS 1.2 or later, and pins the configured name as the verification identity: an IP literal is compared
-  as an address and is sent without SNI, and a host name is compared as a host name and also sent as SNI. A
-  completed handshake is therefore the only way `sctls_handshake` reports `complete`, and a refusal is reported
-  as the typed check that refused the peer rather than as a message to be parsed.
+  produced. Record-stream sessions (`Tls.Session`) require a peer certificate, require TLS 1.2 or later, and pin
+  the configured name as the verification identity: an IP literal is compared as an address and is sent without
+  SNI, and a host name is compared as a host name and also sent as SNI. Record-free handshake sessions
+  (`Tls.Handshake`) use the same trust-store and `caFile` policy but require TLS 1.3 only: the client role
+  verifies the peer certificate and hostname/IP identity with the same IP no-SNI and host-name SNI rules, while
+  the server role requires and verifies a client certificate with no hostname check. A completed handshake is
+  therefore the only way `sctls_handshake` reports `complete`, and a refusal is reported as the typed check that
+  refused the peer rather than as a message to be parsed.
 
-  A client identity is optional and arrives as a PEM certificate and matching PEM private key. Both paths must be
-  supplied together; supplying exactly one is refused as `setup`. The certificate is loaded into the session
-  context, the private key is loaded beside it, and OpenSSL's check that the key matches the certificate runs
-  before any handshake byte; a failure at each step is refused as `clientCertificate`, `clientKey`, or
-  `clientKeyCheck`. A session with neither path behaves as before and presents no identity. A peer that demands
-  one is observed on the read path: only the TLS 1.3 `certificate_required` alert, OpenSSL reason 1116, is
-  reported as `clientIdentityRequired`. The TLS 1.2 alert carries no dedicated reason and is reported as
-  `handshake`.
+  A client identity is optional for a record-stream session and the handshake client role, and arrives as a PEM
+  certificate and matching PEM private key. Both paths must be supplied together; supplying exactly one is
+  refused as `setup`. The certificate is loaded into the session context, the private key is loaded beside it, and
+  OpenSSL's check that the key matches the certificate runs before any handshake byte; a failure at each step is
+  refused as `clientCertificate`, `clientKey`, or `clientKeyCheck`. A session in either of those roles with
+  neither path presents no identity. For the record-stream session, a peer that demands one is observed on the
+  read path: only the TLS 1.3 `certificate_required` alert, OpenSSL reason 1116, is reported as
+  `clientIdentityRequired`. The TLS 1.2 alert carries no dedicated reason and is reported as `handshake`. The
+  handshake server role requires its own `serverCertFile`/`serverKeyFile` pair and refuses the client identity
+  fields.
 
-  Post-handshake authentication is opt-in for the same per-session configuration. When the caller enables it,
-  the session asks OpenSSL to advertise the TLS 1.3 `post_handshake_auth` extension before the first handshake
-  call, so a TLS 1.3 peer may send a CertificateRequest after the handshake. The read path processes that request
-  and answers it from the configured identity, queuing the answer as output; a session with no identity reports
-  the peer's `certificate_required` alert through the same `clientIdentityRequired` mapping as the initial
-  handshake. With the flag off the extension is absent, so a peer's supported post-handshake request fails on
-  the peer's side before anything is sent.
+  For the record-stream session, post-handshake authentication is opt-in for the same per-session configuration.
+  When the caller enables it, the session asks OpenSSL to advertise the TLS 1.3 `post_handshake_auth` extension
+  before the first handshake call, so a TLS 1.3 peer may send a CertificateRequest after the handshake. The read
+  path processes that request and answers it from the configured identity, queuing the answer as output; a
+  session with no identity reports the peer's `certificate_required` alert through the same
+  `clientIdentityRequired` mapping as the initial handshake. With the flag off the extension is absent, so a
+  peer's supported post-handshake request fails on the peer's side before anything is sent. The handshake client
+  role sets the same extension when the flag is enabled, while the handshake server role ignores the flag.
 
   ALPN is configured per session from the caller's comma-separated list, encoded here into the wire form the
   extension carries, and that exact wire offer is retained for the life of the session. A nonempty protocol the
@@ -40,9 +49,10 @@
   selection refuses the handshake as `handshake`. `sctls_alpn_selected` reports a selection the same predicate
   accepts, and reports none when the peer selected nothing, including a peer that ignores the extension.
 
-  The host, the optional certificate-authority path, and the ALPN list reach C-string entry points that stop at
-  the first NUL, so a Lean string carrying an embedded NUL cannot be represented without truncating it. Each of
-  those inputs is measured by its content length and refused as `setup` before any C-string call uses it.
+  The host in the client roles, the optional certificate-authority path, the optional identity paths, and the
+  ALPN list reach C-string entry points that stop at the first NUL, so a Lean string carrying an embedded NUL
+  cannot be represented without truncating it. Each of those inputs a session consumes is measured by its content
+  length and refused as `setup` before any C-string call uses it.
 
   End of stream is the peer's to prove. `sctls_input_eof` reports that the transport has ended; `sctls_read`
   accepts an end only when the peer's close_notify arrived. A transport that stops mid-stream is reported as a
@@ -50,8 +60,9 @@
   end.
 
   A handle is not thread-safe and is not shared: one caller serializes every call on one handle, and may drive
-  one direction at a time. `sctls_new` is the only producer of a handle and `sctls_free` the only place that
-  releases it. Every allocation is released on every path, including every setup failure.
+  one direction at a time. `sctls_new` and `sctls_hs_new` are the only producers of a handle, and `sctls_free`
+  and `sctls_hs_free` are the only places that release one. Every allocation is released on every path,
+  including every setup failure.
 
   ## The Lean value interface
 
@@ -64,7 +75,8 @@
     caFile                  0     the configured certificate-authority file could not be loaded
     untrustedCa             1     the peer's chain did not verify to a trusted anchor
     hostnameMismatch        2     the peer's certificate does not name the configured host
-    protocolVersion         3     the peer does not speak TLS 1.2 or later
+    protocolVersion         3     the peer does not speak the version the session requires (TLS 1.2 or later
+                                   for record-stream sessions, TLS 1.3 for handshake sessions)
     truncated               4     the transport ended without the peer's close_notify
     record                  5     the TLS record layer failed
     allocation              6     native state could not be allocated
@@ -107,6 +119,7 @@ clean.
 */
 
 #include <lean/lean.h>
+#include <openssl/core_dispatch.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509err.h>
@@ -118,8 +131,10 @@ clean.
 #include <string.h>
 #include <sys/stat.h>
 
-#if OPENSSL_VERSION_NUMBER < 0x30000000L
-#error "sc-tls requires OpenSSL 3.0.0 or later"
+/* OpenSSL 3.5.0 is required for `SSL_set_quic_tls_cbs`, the message-level handshake surface the record-free
+   handshake session drives. */
+#if OPENSSL_VERSION_NUMBER < 0x30500000L
+#error "sc-tls requires OpenSSL 3.5.0 or later for SSL_set_quic_tls_cbs"
 #endif
 
 /* Largest buffer handed to one `SSL_read`/`SSL_write`/BIO transfer, because the OpenSSL entry points take an
@@ -141,6 +156,49 @@ enum {
   SCTLS_ERROR_CLIENT_KEY = 10,
   SCTLS_ERROR_CLIENT_KEY_CHECK = 11,
   SCTLS_ERROR_CLIENT_IDENTITY_REQUIRED = 12
+};
+
+/* Constructor tags for the `Tls.Handshake.Error` carrier. `refused` carries a `Tls.Error` tag as a scalar
+   uint8 field and an `Option UInt8` alert object, in the layout Lean compiles for that mixed inductive;
+   `keyUpdate`, `serverCertificate`, `serverKey`, and `serverKeyCheck` are boxed nullary scalar constructors,
+   and `peerCertificateRequired` carries one `Option UInt8` alert object. Constructor tags for `Phase`, `Role`,
+   `Direction`, and `CipherSuite` match the enum-like tags used by the handshake event builders below. */
+enum {
+  SCTLS_HS_ERROR_REFUSED = 0,
+  SCTLS_HS_ERROR_KEY_UPDATE = 1,
+  SCTLS_HS_ERROR_SERVER_CERTIFICATE = 2,
+  SCTLS_HS_ERROR_SERVER_KEY = 3,
+  SCTLS_HS_ERROR_SERVER_KEY_CHECK = 4,
+  SCTLS_HS_ERROR_PEER_CERTIFICATE_REQUIRED = 5
+};
+
+enum {
+  SCTLS_HS_PHASE_PLAINTEXT = 0,
+  SCTLS_HS_PHASE_EARLY = 1,
+  SCTLS_HS_PHASE_HANDSHAKE = 2,
+  SCTLS_HS_PHASE_APPLICATION = 3
+};
+
+enum {
+  SCTLS_HS_DIRECTION_CLIENT_TO_SERVER = 0,
+  SCTLS_HS_DIRECTION_SERVER_TO_CLIENT = 1
+};
+
+enum {
+  SCTLS_HS_SUITE_AES128_GCM_SHA256 = 0,
+  SCTLS_HS_SUITE_CHACHA20_POLY1305_SHA256 = 1,
+  SCTLS_HS_SUITE_AES256_GCM_SHA384 = 2
+};
+
+enum {
+  SCTLS_HS_ROLE_CLIENT = 0,
+  SCTLS_HS_ROLE_SERVER = 1
+};
+
+enum {
+  SCTLS_HS_EVENT_OUTPUT = 0,
+  SCTLS_HS_EVENT_SECRET = 1,
+  SCTLS_HS_EVENT_COMPLETE = 2
 };
 
 /* Constructor tags for `HandshakeStep`, `ReadOutcome` and `WriteOutcome`, in the order documented above. */
@@ -170,9 +228,9 @@ enum {
   SCTLS_SHUTDOWN_REFUSED = 3
 };
 
-/* One TLS session: its client context, its one session object, the name the session verifies, and the ALPN
-   offer it sent. The offer is retained so a peer's selection can be checked against the protocols the session
-   actually offered; `complete` records that the handshake finished and that check passed. */
+/* One record-stream TLS session: its client context, its one session object, the name the session verifies, and
+   the ALPN offer it sent. The offer is retained so a peer's selection can be checked against the protocols the
+   session actually offered; `complete` records that the handshake finished and that check passed. */
 typedef struct {
   SSL_CTX *ctx;
   SSL *ssl;
@@ -192,7 +250,7 @@ typedef struct {
 
 Lean has three runtime shapes among the result types here, and the bridge must build each in its own shape:
 
-- `Error` and `HandshakeStep` have only constructors without fields, so Lean represents a value as a boxed
+- `Tls.Error` and `HandshakeStep` have only constructors without fields, so Lean represents a value as a boxed
   constructor index (`lean_box`). This is also how the compiler reads them back: `lean_unbox` on the payload of
   an `Except`.
 - `ReadOutcome`, `WriteOutcome` and `Option` mix constructors with and without fields, so every value is a heap
@@ -271,10 +329,12 @@ typedef struct {
   int unexpected_eof;    /* the peer's stream ended without a close_notify */
   int identity_required; /* the TLS 1.3 certificate_required alert is present */
   int alert;             /* a fatal alert the peer sent is present */
+  int peer_certificate_missing; /* a server saw the client send no certificate */
 } sctls_error_facts;
 
 /* Whether one OpenSSL reason names a protocol-version refusal. The list is the version-related subset OpenSSL
-   reports for a client whose minimum is TLS 1.2: a peer's alert, a version it cannot accept, or a local check. */
+   reports for a record-stream session whose minimum is TLS 1.2 and a handshake session whose minimum is TLS 1.3:
+   a peer's alert, a version it cannot accept, or a local check. */
 static int sctls_reason_is_version(int reason) {
   switch (reason) {
 #ifdef SSL_R_UNSUPPORTED_PROTOCOL
@@ -304,7 +364,7 @@ static int sctls_reason_is_version(int reason) {
 /* Drain the error queue, recording the facts the classification needs. OpenSSL's queue is per-thread and holds
    only the errors of the failed call, because each entry point clears it first. */
 static sctls_error_facts sctls_read_error_facts(void) {
-  sctls_error_facts facts = {1, 0, 0, 0, 0};
+  sctls_error_facts facts = {1, 0, 0, 0, 0, 0};
   for (unsigned long error = ERR_get_error(); error != 0; error = ERR_get_error()) {
     int reason = ERR_GET_REASON(error);
     facts.empty = 0;
@@ -327,6 +387,11 @@ static sctls_error_facts sctls_read_error_facts(void) {
 #ifdef SSL_R_TLSV13_ALERT_CERTIFICATE_REQUIRED
     if (reason == SSL_R_TLSV13_ALERT_CERTIFICATE_REQUIRED) {
       facts.identity_required = 1;
+    }
+#endif
+#ifdef SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE
+    if (reason == SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE) {
+      facts.peer_certificate_missing = 1;
     }
 #endif
   }
@@ -631,6 +696,89 @@ static int sctls_load_platform_roots(SSL_CTX *ctx) {
   return sctls_dir_list_present(env_dir != NULL ? env_dir : X509_get_default_cert_dir());
 }
 
+/* Load the platform trust store, add the caller's certificate-authority file, and load and check the optional
+   identity pair (the client pair for record-stream and client-role handshake sessions, the server pair for a
+   handshake server). Returns 1 when the context is ready, and 0 with the typed refusal in `*failure_out`
+   otherwise. The exact classification and ordering are shared by the record-stream and handshake sessions. */
+static int sctls_load_credentials(SSL_CTX *ctx, const char *ca_file, const char *cert_file,
+                                  const char *key_file, unsigned *failure_out) {
+  /* The platform roots are the default anchor, including the distribution-bundle fallback above. A caller's file
+     is added to that store, so it extends the platform roots and is the only anchor when the host has none; with
+     neither, the session has nothing to verify against and is refused before the handshake instead of failing
+     every peer as `untrustedCa`. */
+  int defaults_loaded = sctls_load_platform_roots(ctx);
+  if (defaults_loaded < 0) {
+    *failure_out = SCTLS_ERROR_ALLOCATION;
+    return 0;
+  }
+  if (ca_file != NULL) {
+    /* Whether a file exists at the named path is a configuration question, while whether a file that does exist
+       can be read is a trust-store question. Probing the path keeps those classifications apart: a path with no
+       file is refused as `setup`, and only a file that is present is offered to OpenSSL, whose own refusal then
+       reports `caFile`. A probe that fails for any reason other than absence found something at the path that
+       cannot be reached, which is likewise `caFile`. */
+    struct stat probe;
+    if (stat(ca_file, &probe) != 0) {
+      *failure_out = (errno == ENOENT || errno == ENOTDIR) ? SCTLS_ERROR_SETUP
+                                                           : SCTLS_ERROR_CA_FILE;
+      return 0;
+    }
+    if (SSL_CTX_load_verify_locations(ctx, ca_file, NULL) != 1) {
+      *failure_out = SCTLS_ERROR_CA_FILE;
+      return 0;
+    }
+  } else if (!defaults_loaded) {
+    *failure_out = SCTLS_ERROR_SETUP;
+    return 0;
+  }
+
+  /* The identity pair is loaded and checked here, before the session object exists, so a certificate it cannot
+     present is refused before any handshake byte. The context owns the parsed certificate and key; the single
+     cleanup path below releases them along with the context on every refusal. */
+  if (cert_file != NULL) {
+    if (SSL_CTX_use_certificate_chain_file(ctx, cert_file) != 1) {
+      *failure_out = SCTLS_ERROR_CLIENT_CERTIFICATE;
+      return 0;
+    }
+    if (SSL_CTX_use_PrivateKey_file(ctx, key_file, SSL_FILETYPE_PEM) != 1) {
+      /* The certificate is already loaded, so OpenSSL's own load path checks the key against it and reports a
+         key that parses but does not match as the key-check refusal. Any other failure is the key file. */
+      *failure_out = sctls_key_load_mismatch() ? SCTLS_ERROR_CLIENT_KEY_CHECK
+                                               : SCTLS_ERROR_CLIENT_KEY;
+      return 0;
+    }
+    if (SSL_CTX_check_private_key(ctx) != 1) {
+      *failure_out = SCTLS_ERROR_CLIENT_KEY_CHECK;
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* Configure the verified host name, SNI for a DNS name, and ALPN wire offer on `ssl`. Returns 1 on success and 0
+   when OpenSSL refuses the configuration, which the caller reports as `setup`. */
+static int sctls_configure_host_alpn(SSL *ssl, const char *host, size_t host_length,
+                                     const unsigned char *alpn_wire, size_t alpn_length) {
+  X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
+  X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+  if (sctls_host_is_address(host)) {
+    if (X509_VERIFY_PARAM_set1_ip_asc(param, host) != 1) {
+      return 0;
+    }
+  } else {
+    if (X509_VERIFY_PARAM_set1_host(param, host, host_length) != 1) {
+      return 0;
+    }
+    if (SSL_set_tlsext_host_name(ssl, host) != 1) {
+      return 0;
+    }
+  }
+  if (alpn_wire != NULL && SSL_set_alpn_protos(ssl, alpn_wire, (unsigned int)alpn_length) != 0) {
+    return 0;
+  }
+  return 1;
+}
+
 /*! ## Open one session
 
 The platform trust store is loaded first and the caller's certificate-authority file is added to it, so a private
@@ -713,53 +861,8 @@ LEAN_EXPORT lean_object *sctls_new(b_lean_obj_arg host_obj, b_lean_obj_arg ca_ob
   SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION);
   SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
 
-  /* The platform roots are the default anchor, including the distribution-bundle fallback above. A caller's file
-     is added to that store, so it extends the platform roots and is the only anchor when the host has none; with
-     neither, the session has nothing to verify against and is refused before the handshake instead of failing
-     every peer as `untrustedCa`. */
-  int defaults_loaded = sctls_load_platform_roots(ctx);
-  if (defaults_loaded < 0) {
-    failure = SCTLS_ERROR_ALLOCATION;
+  if (!sctls_load_credentials(ctx, ca_file, cert_file, key_file, &failure)) {
     goto fail;
-  }
-  if (ca_file != NULL) {
-    /* Whether a file exists at the named path is a configuration question, while whether a file that does exist
-       can be read is a trust-store question. Probing the path keeps those classifications apart: a path with no
-       file is refused as `setup`, and only a file that is present is offered to OpenSSL, whose own refusal then
-       reports `caFile`. A probe that fails for any reason other than absence found something at the path that
-       cannot be reached, which is likewise `caFile`. */
-    struct stat probe;
-    if (stat(ca_file, &probe) != 0) {
-      failure = (errno == ENOENT || errno == ENOTDIR) ? SCTLS_ERROR_SETUP : SCTLS_ERROR_CA_FILE;
-      goto fail;
-    }
-    if (SSL_CTX_load_verify_locations(ctx, ca_file, NULL) != 1) {
-      failure = SCTLS_ERROR_CA_FILE;
-      goto fail;
-    }
-  } else if (!defaults_loaded) {
-    failure = SCTLS_ERROR_SETUP;
-    goto fail;
-  }
-
-  /* The identity pair is loaded and checked here, before the session object exists, so a certificate it cannot
-     present is refused before any handshake byte. The context owns the parsed certificate and key; the single
-     cleanup path below releases them along with the context on every refusal. */
-  if (cert_file != NULL) {
-    if (SSL_CTX_use_certificate_chain_file(ctx, cert_file) != 1) {
-      failure = SCTLS_ERROR_CLIENT_CERTIFICATE;
-      goto fail;
-    }
-    if (SSL_CTX_use_PrivateKey_file(ctx, key_file, SSL_FILETYPE_PEM) != 1) {
-      /* The certificate is already loaded, so OpenSSL's own load path checks the key against it and reports a
-         key that parses but does not match as the key-check refusal. Any other failure is the key file. */
-      failure = sctls_key_load_mismatch() ? SCTLS_ERROR_CLIENT_KEY_CHECK : SCTLS_ERROR_CLIENT_KEY;
-      goto fail;
-    }
-    if (SSL_CTX_check_private_key(ctx) != 1) {
-      failure = SCTLS_ERROR_CLIENT_KEY_CHECK;
-      goto fail;
-    }
   }
 
   ssl = SSL_new(ctx);
@@ -789,25 +892,7 @@ LEAN_EXPORT lean_object *sctls_new(b_lean_obj_arg host_obj, b_lean_obj_arg ca_ob
     SSL_set_post_handshake_auth(ssl, 1);
   }
 
-  X509_VERIFY_PARAM *param = SSL_get0_param(ssl);
-  X509_VERIFY_PARAM_set_hostflags(param, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-  if (sctls_host_is_address(host)) {
-    if (X509_VERIFY_PARAM_set1_ip_asc(param, host) != 1) {
-      failure = SCTLS_ERROR_SETUP;
-      goto fail;
-    }
-  } else {
-    if (X509_VERIFY_PARAM_set1_host(param, host, host_length) != 1) {
-      failure = SCTLS_ERROR_SETUP;
-      goto fail;
-    }
-    if (SSL_set_tlsext_host_name(ssl, host) != 1) {
-      failure = SCTLS_ERROR_SETUP;
-      goto fail;
-    }
-  }
-
-  if (alpn_wire != NULL && SSL_set_alpn_protos(ssl, alpn_wire, (unsigned int)alpn_length) != 0) {
+  if (!sctls_configure_host_alpn(ssl, host, host_length, alpn_wire, alpn_length)) {
     failure = SCTLS_ERROR_SETUP;
     goto fail;
   }
@@ -1218,7 +1303,7 @@ LEAN_EXPORT lean_object *sctls_validate_selected(b_lean_obj_arg offered_wire, b_
 /*! ## Release the session
 
 Frees the session object (which owns both memory BIOs), its context, the remembered name, and the retained ALPN
-offer. This is the only place a session is released. */
+offer. This is the only place a record-stream session is released. */
 LEAN_EXPORT lean_object *sctls_free(size_t handle) {
   sctls_session *session = (sctls_session *)handle;
   if (session != NULL) {
@@ -1230,6 +1315,1068 @@ LEAN_EXPORT lean_object *sctls_free(size_t handle) {
     }
     free(session->host);
     free(session->alpn_offer);
+    free(session);
+  }
+  return sctls_io_unit();
+}
+
+/*! ## Record-free TLS 1.3 handshake sessions
+
+One handshake session is one OpenSSL SSL object configured with `SSL_set_quic_tls_cbs`; the record layer is
+replaced by callbacks that append outbound handshake message chunks, per-direction traffic secrets, and the
+authenticated completion record to the native event queue, and that take inbound handshake message bytes from
+per-phase queues. The callbacks never call into Lean. `drain` copies the queued events into Lean values and
+clears the queue; `abort` clears the queues and marks the session terminal; `free` is the sole native release.
+
+OpenSSL's QUIC-TLS callbacks carry no phase parameter on their send/receive entry points: the protection level
+is established by `yield_secret` (read or write direction), which is tracked as the current TLS phase for
+tagging outbound chunks and selecting the inbound queue. The callback's protection-level values correspond to
+the public TLS phases; no OpenSSL or transport-level vocabulary reaches the public Lean surface. Peer extension
+0x39 data comes from `got_transport_params`, which is invoked only when the peer actually sent the extension,
+so absence and present-but-empty remain distinct. Alerts are delivered only to the alert callback and never
+enter the outbound handshake queue. */
+
+typedef struct sctls_hs_buf {
+  unsigned char *data;
+  size_t len;
+  struct sctls_hs_buf *next;
+} sctls_hs_buf;
+
+typedef struct sctls_hs_event {
+  unsigned char kind;
+  unsigned char phase;
+  unsigned char direction;
+  unsigned char suite;
+  unsigned char *data;
+  size_t len;
+  int ext_present;
+  unsigned char *ext_data;
+  size_t ext_len;
+  struct sctls_hs_event *next;
+} sctls_hs_event;
+
+typedef struct {
+  unsigned char header[4];
+  size_t header_have;
+  uint32_t body_remaining;
+  int key_update_pending;
+} sctls_hs_framer;
+
+typedef struct {
+  SSL_CTX *ctx;
+  SSL *ssl;
+  char *host;
+  unsigned char *alpn_offer;
+  size_t alpn_offer_length;
+  unsigned char *local_ext;
+  size_t local_ext_len;
+  unsigned char role;
+  int complete;
+  int aborted;
+  int failed;
+  int key_update_terminal;
+  int internal_error;
+  int alert_seen;
+  unsigned char last_alert;
+  unsigned char write_phase;
+  unsigned char read_phase;
+  int peer_ext_present;
+  unsigned char *peer_ext_data;
+  size_t peer_ext_len;
+  sctls_hs_buf *in_head[4];
+  sctls_hs_buf *in_tail[4];
+  int provided_phase;
+  sctls_hs_framer frame[4];
+  sctls_hs_event *ev_head;
+  sctls_hs_event *ev_tail;
+} sctls_hs_session;
+
+/* `Tls.Handshake.Error.refused (error : Tls.Error) (alert : Option UInt8)`: Lean stores the alert object as
+   field 0 and the `Tls.Error` enumeration tag as a scalar uint8 at offset `sizeof(void*)`. */
+static lean_object *sctls_hs_mk_error_refused(unsigned tls_tag, int alert_seen, unsigned char alert) {
+  lean_object *option;
+  if (alert_seen) {
+    option = lean_alloc_ctor(1, 1, 0);
+    lean_ctor_set(option, 0, lean_box((size_t)alert));
+  } else {
+    option = lean_box(0);
+  }
+  lean_object *error = lean_alloc_ctor(SCTLS_HS_ERROR_REFUSED, 1, 1);
+  lean_ctor_set(error, 0, option);
+  lean_ctor_set_uint8(error, sizeof(void*) * 1, (uint8_t)tls_tag);
+  return error;
+}
+
+/* `Tls.Handshake.Error.keyUpdate`, the nullary scalar constructor. */
+static lean_object *sctls_hs_mk_error_key_update(void) {
+  return lean_box(SCTLS_HS_ERROR_KEY_UPDATE);
+}
+
+/* `Tls.Handshake.Error.peerCertificateRequired (alert : Option UInt8)`. */
+static lean_object *sctls_hs_mk_error_peer_required(int alert_seen, unsigned char alert) {
+  lean_object *option;
+  if (alert_seen) {
+    option = lean_alloc_ctor(1, 1, 0);
+    lean_ctor_set(option, 0, lean_box((size_t)alert));
+  } else {
+    option = lean_box(0);
+  }
+  lean_object *error = lean_alloc_ctor(SCTLS_HS_ERROR_PEER_CERTIFICATE_REQUIRED, 1, 0);
+  lean_ctor_set(error, 0, option);
+  return error;
+}
+
+static lean_object *sctls_hs_except_error(lean_object *error) {
+  lean_object *result = lean_alloc_ctor(0, 1, 0);
+  lean_ctor_set(result, 0, error);
+  return result;
+}
+
+static lean_object *sctls_hs_io_refused(unsigned tls_tag, int alert_seen, unsigned char alert) {
+  return lean_io_result_mk_ok(
+      sctls_hs_except_error(sctls_hs_mk_error_refused(tls_tag, alert_seen, alert)));
+}
+
+static lean_object *sctls_hs_refusal(sctls_hs_session *session, unsigned tls_tag) {
+  return sctls_hs_io_refused(tls_tag, session->alert_seen, session->last_alert);
+}
+
+static lean_object *sctls_hs_io_key_update(void) {
+  return lean_io_result_mk_ok(sctls_hs_except_error(sctls_hs_mk_error_key_update()));
+}
+
+/* A nullary `Tls.Handshake.Error` constructor returned directly as `.error`. */
+static lean_object *sctls_hs_io_direct_error(unsigned error_tag) {
+  return lean_io_result_mk_ok(sctls_hs_except_error(lean_box(error_tag)));
+}
+
+static lean_object *sctls_hs_io_peer_required(sctls_hs_session *session) {
+  return lean_io_result_mk_ok(sctls_hs_except_error(
+      sctls_hs_mk_error_peer_required(session->alert_seen, session->last_alert)));
+}
+
+static lean_object *sctls_hs_io_ok_unit(void) {
+  return lean_io_result_mk_ok(sctls_mk_except_ok(lean_box(0)));
+}
+
+static void sctls_hs_clear_events(sctls_hs_session *session) {
+  sctls_hs_event *event = session->ev_head;
+  while (event != NULL) {
+    sctls_hs_event *next = event->next;
+    free(event->data);
+    free(event->ext_data);
+    free(event);
+    event = next;
+  }
+  session->ev_head = NULL;
+  session->ev_tail = NULL;
+}
+
+static void sctls_hs_clear_inputs(sctls_hs_session *session) {
+  for (int phase = 0; phase < 4; phase++) {
+    sctls_hs_buf *buffer = session->in_head[phase];
+    while (buffer != NULL) {
+      sctls_hs_buf *next = buffer->next;
+      free(buffer->data);
+      free(buffer);
+      buffer = next;
+    }
+    session->in_head[phase] = NULL;
+    session->in_tail[phase] = NULL;
+  }
+  session->provided_phase = -1;
+}
+
+static int sctls_hs_event_append(sctls_hs_session *session, sctls_hs_event *event) {
+  event->next = NULL;
+  if (session->ev_tail != NULL) {
+    session->ev_tail->next = event;
+  } else {
+    session->ev_head = event;
+  }
+  session->ev_tail = event;
+  return 1;
+}
+
+static int sctls_hs_push_output(sctls_hs_session *session, unsigned char phase,
+                                const unsigned char *data, size_t len) {
+  sctls_hs_event *event = calloc(1, sizeof *event);
+  if (event == NULL) {
+    return 0;
+  }
+  unsigned char *copy = malloc(len > 0 ? len : 1);
+  if (copy == NULL) {
+    free(event);
+    return 0;
+  }
+  if (len > 0) {
+    memcpy(copy, data, len);
+  }
+  event->kind = SCTLS_HS_EVENT_OUTPUT;
+  event->phase = phase;
+  event->data = copy;
+  event->len = len;
+  return sctls_hs_event_append(session, event);
+}
+
+static int sctls_hs_push_secret(sctls_hs_session *session, unsigned char phase,
+                                unsigned char direction, unsigned char suite,
+                                const unsigned char *secret, size_t len) {
+  sctls_hs_event *event = calloc(1, sizeof *event);
+  if (event == NULL) {
+    return 0;
+  }
+  unsigned char *copy = malloc(len > 0 ? len : 1);
+  if (copy == NULL) {
+    free(event);
+    return 0;
+  }
+  if (len > 0) {
+    memcpy(copy, secret, len);
+  }
+  event->kind = SCTLS_HS_EVENT_SECRET;
+  event->phase = phase;
+  event->direction = direction;
+  event->suite = suite;
+  event->data = copy;
+  event->len = len;
+  return sctls_hs_event_append(session, event);
+}
+
+static int sctls_hs_push_complete(sctls_hs_session *session, const unsigned char *alpn,
+                                  size_t alpn_len, unsigned char suite, int ext_present,
+                                  const unsigned char *ext_data, size_t ext_len) {
+  sctls_hs_event *event = calloc(1, sizeof *event);
+  if (event == NULL) {
+    return 0;
+  }
+  unsigned char *alpn_copy = malloc(alpn_len > 0 ? alpn_len : 1);
+  unsigned char *ext_copy = NULL;
+  if (alpn_copy == NULL) {
+    free(event);
+    return 0;
+  }
+  if (alpn_len > 0) {
+    memcpy(alpn_copy, alpn, alpn_len);
+  }
+  if (ext_present && ext_len > 0) {
+    ext_copy = malloc(ext_len);
+    if (ext_copy == NULL) {
+      free(alpn_copy);
+      free(event);
+      return 0;
+    }
+    memcpy(ext_copy, ext_data, ext_len);
+  }
+  event->kind = SCTLS_HS_EVENT_COMPLETE;
+  event->suite = suite;
+  event->data = alpn_copy;
+  event->len = alpn_len;
+  event->ext_present = ext_present;
+  event->ext_data = ext_copy;
+  event->ext_len = ext_len;
+  return sctls_hs_event_append(session, event);
+}
+
+static int sctls_hs_push_input(sctls_hs_session *session, unsigned char phase,
+                               const unsigned char *data, size_t len) {
+  if (len == 0) {
+    return 1;
+  }
+  sctls_hs_buf *buffer = malloc(sizeof *buffer);
+  if (buffer == NULL) {
+    return 0;
+  }
+  unsigned char *copy = malloc(len);
+  if (copy == NULL) {
+    free(buffer);
+    return 0;
+  }
+  memcpy(copy, data, len);
+  buffer->data = copy;
+  buffer->len = len;
+  buffer->next = NULL;
+  if (session->in_tail[phase] != NULL) {
+    session->in_tail[phase]->next = buffer;
+  } else {
+    session->in_head[phase] = buffer;
+  }
+  session->in_tail[phase] = buffer;
+  return 1;
+}
+
+/* Parse TLS handshake message framing over one phase's incoming bytes: a 4-byte type/length header followed by
+   the body length, across arbitrary feed chunk boundaries and multiple messages per feed. The body is skipped by
+   its declared length so payload bytes are never scanned. Returns 1 when an application-phase KeyUpdate message
+   type is parsed. */
+static int sctls_hs_frame_bytes(sctls_hs_framer *framer, unsigned char phase,
+                                const unsigned char *data, size_t len) {
+  size_t offset = 0;
+  while (offset < len) {
+    if (framer->header_have < 4) {
+      size_t take = 4 - framer->header_have;
+      if (take > len - offset) {
+        take = len - offset;
+      }
+      memcpy(framer->header + framer->header_have, data + offset, take);
+      framer->header_have += take;
+      offset += take;
+      if (framer->header_have < 4) {
+        continue;
+      }
+      framer->body_remaining = ((uint32_t)framer->header[1] << 16)
+                               | ((uint32_t)framer->header[2] << 8)
+                               | (uint32_t)framer->header[3];
+      if (phase == SCTLS_HS_PHASE_APPLICATION && framer->header[0] == 24) {
+        framer->key_update_pending = 1;
+      }
+      if (framer->body_remaining == 0) {
+        if (framer->key_update_pending) {
+          return 1;
+        }
+        framer->header_have = 0;
+      }
+    } else {
+      size_t skip = framer->body_remaining;
+      if (skip > len - offset) {
+        skip = len - offset;
+      }
+      offset += skip;
+      framer->body_remaining -= (uint32_t)skip;
+      if (framer->body_remaining == 0) {
+        if (framer->key_update_pending) {
+          return 1;
+        }
+        framer->header_have = 0;
+      }
+    }
+  }
+  return 0;
+}
+
+static int sctls_hs_phase_from_level(uint32_t level, unsigned char *phase_out) {
+  switch (level) {
+  case OSSL_RECORD_PROTECTION_LEVEL_NONE:
+    *phase_out = SCTLS_HS_PHASE_PLAINTEXT;
+    return 1;
+  case OSSL_RECORD_PROTECTION_LEVEL_EARLY:
+    *phase_out = SCTLS_HS_PHASE_EARLY;
+    return 1;
+  case OSSL_RECORD_PROTECTION_LEVEL_HANDSHAKE:
+    *phase_out = SCTLS_HS_PHASE_HANDSHAKE;
+    return 1;
+  case OSSL_RECORD_PROTECTION_LEVEL_APPLICATION:
+    *phase_out = SCTLS_HS_PHASE_APPLICATION;
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+static const char *sctls_hs_suite_name(unsigned char tag) {
+  switch (tag) {
+  case SCTLS_HS_SUITE_AES128_GCM_SHA256:
+    return "TLS_AES_128_GCM_SHA256";
+  case SCTLS_HS_SUITE_CHACHA20_POLY1305_SHA256:
+    return "TLS_CHACHA20_POLY1305_SHA256";
+  case SCTLS_HS_SUITE_AES256_GCM_SHA384:
+    return "TLS_AES_256_GCM_SHA384";
+  default:
+    return NULL;
+  }
+}
+
+/* Build OpenSSL's colon-separated TLS 1.3 cipher-suite list from the caller's ordered tags. Returns 1 with
+   `*out` owned by the caller, 0 for an empty or unknown list, and -1 when allocation fails. */
+static int sctls_hs_suites_string(const unsigned char *tags, size_t count, char **out) {
+  *out = NULL;
+  if (count == 0) {
+    return 0;
+  }
+  size_t total = 0;
+  for (size_t i = 0; i < count; i++) {
+    const char *name = sctls_hs_suite_name(tags[i]);
+    if (name == NULL) {
+      return 0;
+    }
+    total += strlen(name);
+    if (i + 1 < count) {
+      total += 1;
+    }
+  }
+  char *string = malloc(total + 1);
+  if (string == NULL) {
+    return -1;
+  }
+  size_t used = 0;
+  for (size_t i = 0; i < count; i++) {
+    const char *name = sctls_hs_suite_name(tags[i]);
+    size_t length = strlen(name);
+    memcpy(string + used, name, length);
+    used += length;
+    if (i + 1 < count) {
+      string[used++] = ':';
+    }
+  }
+  string[used] = '\0';
+  *out = string;
+  return 1;
+}
+
+static int sctls_hs_suite_for_ssl(SSL *ssl, unsigned char *suite_out) {
+  const SSL_CIPHER *cipher = SSL_get_current_cipher(ssl);
+  if (cipher == NULL) {
+    cipher = SSL_get_pending_cipher(ssl);
+  }
+  if (cipher == NULL) {
+    return 0;
+  }
+  switch (SSL_CIPHER_get_protocol_id(cipher)) {
+  case 0x1301:
+    *suite_out = SCTLS_HS_SUITE_AES128_GCM_SHA256;
+    return 1;
+  case 0x1302:
+    *suite_out = SCTLS_HS_SUITE_AES256_GCM_SHA384;
+    return 1;
+  case 0x1303:
+    *suite_out = SCTLS_HS_SUITE_CHACHA20_POLY1305_SHA256;
+    return 1;
+  default:
+    return 0;
+  }
+}
+
+/* Outbound handshake message bytes are queued with the current write phase. */
+static int sctls_hs_crypto_send(SSL *ssl, const unsigned char *buf, size_t buf_len,
+                                size_t *consumed, void *arg) {
+  sctls_hs_session *session = arg;
+  (void)ssl;
+  if (!sctls_hs_push_output(session, session->write_phase, buf, buf_len)) {
+    session->internal_error = SCTLS_ERROR_ALLOCATION;
+    return 0;
+  }
+  *consumed = buf_len;
+  return 1;
+}
+
+/* Inbound handshake message bytes come from the queue of the current read phase. A pointer stays valid until
+   OpenSSL releases it; a zero-length result asks OpenSSL to retry later. */
+static int sctls_hs_crypto_recv(SSL *ssl, const unsigned char **buf, size_t *bytes_read, void *arg) {
+  sctls_hs_session *session = arg;
+  (void)ssl;
+  int phase = session->read_phase;
+  if (phase < 0 || phase > 3 || session->in_head[phase] == NULL) {
+    *buf = NULL;
+    *bytes_read = 0;
+    return 1;
+  }
+  *buf = session->in_head[phase]->data;
+  *bytes_read = session->in_head[phase]->len;
+  session->provided_phase = phase;
+  return 1;
+}
+
+static int sctls_hs_crypto_release(SSL *ssl, size_t bytes_read, void *arg) {
+  sctls_hs_session *session = arg;
+  (void)ssl;
+  int phase = session->provided_phase;
+  if (phase >= 0 && phase <= 3 && session->in_head[phase] != NULL) {
+    sctls_hs_buf *buffer = session->in_head[phase];
+    if (bytes_read >= buffer->len) {
+      session->in_head[phase] = buffer->next;
+      if (session->in_head[phase] == NULL) {
+        session->in_tail[phase] = NULL;
+      }
+      free(buffer->data);
+      free(buffer);
+    } else if (bytes_read > 0) {
+      memmove(buffer->data, buffer->data + bytes_read, buffer->len - bytes_read);
+      buffer->len -= bytes_read;
+    }
+  }
+  session->provided_phase = -1;
+  return 1;
+}
+
+/* The secret callback establishes the current read/write phase, queues a `Secret` event with the TLS-named
+   direction and negotiated cipher suite, and never interprets the bytes. */
+static int sctls_hs_yield_secret(SSL *ssl, uint32_t prot_level, int direction,
+                                 const unsigned char *secret, size_t secret_len, void *arg) {
+  sctls_hs_session *session = arg;
+  unsigned char phase;
+  if (!sctls_hs_phase_from_level(prot_level, &phase)) {
+    return 0;
+  }
+  if (direction != 0 && direction != 1) {
+    return 0;
+  }
+  if (direction == 0) {
+    session->read_phase = phase;
+  } else {
+    session->write_phase = phase;
+  }
+  unsigned char suite;
+  if (!sctls_hs_suite_for_ssl(ssl, &suite)) {
+    return 0;
+  }
+  unsigned char tls_direction;
+  if (session->role == SCTLS_HS_ROLE_CLIENT) {
+    tls_direction = direction == 1 ? SCTLS_HS_DIRECTION_CLIENT_TO_SERVER
+                                   : SCTLS_HS_DIRECTION_SERVER_TO_CLIENT;
+  } else {
+    tls_direction = direction == 1 ? SCTLS_HS_DIRECTION_SERVER_TO_CLIENT
+                                   : SCTLS_HS_DIRECTION_CLIENT_TO_SERVER;
+  }
+  if (!sctls_hs_push_secret(session, phase, tls_direction, suite, secret, secret_len)) {
+    session->internal_error = SCTLS_ERROR_ALLOCATION;
+    return 0;
+  }
+  return 1;
+}
+
+/* The peer extension 0x39 callback is called only when the peer actually sent the extension; an empty extension
+   calls it with length zero, so presence and payload length stay distinct. */
+static int sctls_hs_got_transport_params(SSL *ssl, const unsigned char *params,
+                                         size_t params_len, void *arg) {
+  sctls_hs_session *session = arg;
+  (void)ssl;
+  unsigned char *copy = NULL;
+  if (params_len > 0) {
+    copy = malloc(params_len);
+    if (copy == NULL) {
+      session->internal_error = SCTLS_ERROR_ALLOCATION;
+      return 0;
+    }
+    memcpy(copy, params, params_len);
+  }
+  free(session->peer_ext_data);
+  session->peer_ext_data = copy;
+  session->peer_ext_len = params_len;
+  session->peer_ext_present = 1;
+  return 1;
+}
+
+/* An outbound alert is recorded as the last alert code and never enters the handshake output queue. */
+static int sctls_hs_alert(SSL *ssl, unsigned char alert_code, void *arg) {
+  sctls_hs_session *session = arg;
+  (void)ssl;
+  session->alert_seen = 1;
+  session->last_alert = alert_code;
+  return 1;
+}
+
+static const OSSL_DISPATCH sctls_hs_dispatch[] = {
+    {OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_SEND, (void (*)(void))sctls_hs_crypto_send},
+    {OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RECV_RCD, (void (*)(void))sctls_hs_crypto_recv},
+    {OSSL_FUNC_SSL_QUIC_TLS_CRYPTO_RELEASE_RCD, (void (*)(void))sctls_hs_crypto_release},
+    {OSSL_FUNC_SSL_QUIC_TLS_YIELD_SECRET, (void (*)(void))sctls_hs_yield_secret},
+    {OSSL_FUNC_SSL_QUIC_TLS_GOT_TRANSPORT_PARAMS, (void (*)(void))sctls_hs_got_transport_params},
+    {OSSL_FUNC_SSL_QUIC_TLS_ALERT, (void (*)(void))sctls_hs_alert},
+    {0, NULL},
+};
+
+/* Classify a failed handshake step with the trust, version, and identity taxonomy of the record-stream
+   session; a hostname mismatch is reported only for the client role because the server role has no hostname
+   check. A server that saw the client omit the required client certificate reports `*peer_required = 1` so the
+   caller returns the distinct `peerCertificateRequired` error. The error queue is drained here. */
+static unsigned sctls_hs_classify_failure(sctls_hs_session *session, int *peer_required) {
+  *peer_required = 0;
+  if (session->internal_error != 0) {
+    ERR_clear_error();
+    return (unsigned)session->internal_error;
+  }
+  sctls_error_facts facts = sctls_read_error_facts();
+  if (session->role == SCTLS_HS_ROLE_SERVER && facts.peer_certificate_missing) {
+    *peer_required = 1;
+    return SCTLS_ERROR_HANDSHAKE;
+  }
+  long verify = SSL_get_verify_result(session->ssl);
+  if (verify != X509_V_OK) {
+    ERR_clear_error();
+    if (session->role == SCTLS_HS_ROLE_CLIENT
+        && (verify == X509_V_ERR_HOSTNAME_MISMATCH
+            || verify == X509_V_ERR_IP_ADDRESS_MISMATCH)) {
+      return SCTLS_ERROR_HOSTNAME_MISMATCH;
+    }
+    return SCTLS_ERROR_UNTRUSTED_CA;
+  }
+  if (facts.version) {
+    return SCTLS_ERROR_PROTOCOL_VERSION;
+  }
+  if (facts.identity_required) {
+    return SCTLS_ERROR_CLIENT_IDENTITY_REQUIRED;
+  }
+  if (facts.unexpected_eof) {
+    return SCTLS_ERROR_TRUNCATED;
+  }
+  return SCTLS_ERROR_HANDSHAKE;
+}
+
+/* Server-role ALPN selection: choose the first protocol of the server's configured preference list that the
+   client offered. With no common protocol, or an empty or malformed client list, fail the handshake with the
+   no-application-protocol alert. */
+static int sctls_hs_alpn_select(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                                const unsigned char *in, unsigned int inlen, void *arg) {
+  sctls_hs_session *session = arg;
+  (void)ssl;
+  const unsigned char *server = session->alpn_offer;
+  size_t server_length = session->alpn_offer_length;
+  size_t server_offset = 0;
+  while (server != NULL && server_offset < server_length) {
+    size_t server_token = server[server_offset];
+    server_offset += 1;
+    if (server_token == 0 || server_token > server_length - server_offset) {
+      break;
+    }
+    size_t client_offset = 0;
+    while (client_offset < (size_t)inlen) {
+      size_t client_token = in[client_offset];
+      client_offset += 1;
+      if (client_token == 0 || client_token > (size_t)inlen - client_offset) {
+        break;
+      }
+      if (client_token == server_token
+          && memcmp(server + server_offset, in + client_offset, server_token) == 0) {
+        *out = in + client_offset;
+        *outlen = (unsigned char)server_token;
+        return SSL_TLSEXT_ERR_OK;
+      }
+      client_offset += client_token;
+    }
+    server_offset += server_token;
+  }
+  return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+/* Validate the authenticated handshake result, check the ALPN selection against the offer, and queue the one
+   completion event carrying the negotiated protocol, cipher suite, and peer extension payload. Both roles
+   require a peer selection made from the configured protocol list; the server has no hostname check on its
+   client certificate. */
+static lean_object *sctls_hs_finish_handshake(sctls_hs_session *session) {
+  long verify = SSL_get_verify_result(session->ssl);
+  if (verify != X509_V_OK) {
+    session->failed = 1;
+    ERR_clear_error();
+    unsigned tag = (session->role == SCTLS_HS_ROLE_CLIENT
+                    && (verify == X509_V_ERR_HOSTNAME_MISMATCH
+                        || verify == X509_V_ERR_IP_ADDRESS_MISMATCH))
+                       ? SCTLS_ERROR_HOSTNAME_MISMATCH
+                       : SCTLS_ERROR_UNTRUSTED_CA;
+    return sctls_hs_refusal(session, tag);
+  }
+  const unsigned char *selected = NULL;
+  unsigned int selected_length = 0;
+  SSL_get0_alpn_selected(session->ssl, &selected, &selected_length);
+  if (selected_length == 0
+      || !sctls_alpn_selection_valid(session->alpn_offer, session->alpn_offer_length,
+                                     selected, (size_t)selected_length)) {
+    session->failed = 1;
+    return sctls_hs_refusal(session, SCTLS_ERROR_HANDSHAKE);
+  }
+  unsigned char suite;
+  if (!sctls_hs_suite_for_ssl(session->ssl, &suite)) {
+    session->failed = 1;
+    return sctls_hs_refusal(session, SCTLS_ERROR_HANDSHAKE);
+  }
+  if (!sctls_hs_push_complete(session, selected, (size_t)selected_length, suite,
+                              session->peer_ext_present, session->peer_ext_data,
+                              session->peer_ext_len)) {
+    session->internal_error = SCTLS_ERROR_ALLOCATION;
+    session->failed = 1;
+    return sctls_hs_refusal(session, SCTLS_ERROR_ALLOCATION);
+  }
+  session->complete = 1;
+  return sctls_hs_io_ok_unit();
+}
+
+/*! ## Open one handshake session
+
+Validates the role's configuration with the shared policy: the client role requires a nonempty host and refuses
+server identity fields; the server role requires its certificate/key pair and refuses client identity fields
+while allowing an empty host. Both roles refuse an empty ALPN offer, an empty or unknown cipher-suite list, a
+path carrying an embedded NUL, and the shared `caFile`, trust-store, and identity checks before any handshake
+byte. Server identity load or match failures return the direct `serverCertificate`, `serverKey`, or
+`serverKeyCheck` errors. TLS 1.3 minimum and maximum are fixed, verification is `SSL_VERIFY_PEER` (plus
+`SSL_VERIFY_FAIL_IF_NO_PEER_CERT` for the server role), session tickets are suppressed, and the local extension
+0x39 payload is registered with OpenSSL's QUIC-TLS transport-parameter API. Returns the handle or the typed
+refusal, releasing everything allocated on failure. */
+LEAN_EXPORT lean_object *sctls_hs_new(b_lean_obj_arg host_obj, b_lean_obj_arg ca_obj,
+                                      b_lean_obj_arg cert_obj, b_lean_obj_arg key_obj,
+                                      b_lean_obj_arg server_cert_obj,
+                                      b_lean_obj_arg server_key_obj,
+                                      b_lean_obj_arg alpn_obj, b_lean_obj_arg suites_obj,
+                                      b_lean_obj_arg ext_obj, uint8_t post_handshake_auth,
+                                      uint8_t is_server) {
+  int role_server = is_server != 0;
+  size_t host_length = lean_string_size(host_obj) - 1;
+  const char *host = lean_string_cstr(host_obj);
+  size_t ca_length = 0;
+  const char *ca_file = sctls_option_string(ca_obj, &ca_length);
+  size_t cert_length = 0;
+  const char *cert_file = sctls_option_string(cert_obj, &cert_length);
+  size_t key_length = 0;
+  const char *key_file = sctls_option_string(key_obj, &key_length);
+  size_t server_cert_length = 0;
+  const char *server_cert_file = sctls_option_string(server_cert_obj, &server_cert_length);
+  size_t server_key_length = 0;
+  const char *server_key_file = sctls_option_string(server_key_obj, &server_key_length);
+  size_t alpn_csv_length = lean_string_size(alpn_obj) - 1;
+  const char *alpn_csv = lean_string_cstr(alpn_obj);
+  size_t suites_length = lean_sarray_size(suites_obj);
+  const unsigned char *suites = lean_sarray_cptr(suites_obj);
+  size_t ext_length = lean_sarray_size(ext_obj);
+  const unsigned char *ext_data = lean_sarray_cptr(ext_obj);
+
+  const char *local_cert_file = role_server ? server_cert_file : cert_file;
+  const char *local_key_file = role_server ? server_key_file : key_file;
+
+  unsigned char *alpn_wire = NULL;
+  size_t alpn_length = 0;
+  char *suites_string = NULL;
+  SSL_CTX *ctx = NULL;
+  SSL *ssl = NULL;
+  sctls_hs_session *session = NULL;
+  char *remembered = NULL;
+  unsigned char *local_ext = NULL;
+  unsigned failure = SCTLS_ERROR_ALLOCATION;
+
+  ERR_clear_error();
+
+  if (suites_length == 0 || alpn_csv_length == 0
+      || (ca_file != NULL && sctls_bytes_have_nul(ca_file, ca_length))
+      || sctls_bytes_have_nul(alpn_csv, alpn_csv_length)) {
+    failure = SCTLS_ERROR_SETUP;
+    goto fail;
+  }
+  if (role_server) {
+    if (cert_file != NULL || key_file != NULL
+        || server_cert_file == NULL || server_key_file == NULL
+        || sctls_bytes_have_nul(server_cert_file, server_cert_length)
+        || sctls_bytes_have_nul(server_key_file, server_key_length)) {
+      failure = SCTLS_ERROR_SETUP;
+      goto fail;
+    }
+  } else {
+    if (host_length == 0 || sctls_bytes_have_nul(host, host_length)
+        || server_cert_file != NULL || server_key_file != NULL
+        || (cert_file == NULL) != (key_file == NULL)
+        || (cert_file != NULL && sctls_bytes_have_nul(cert_file, cert_length))
+        || (key_file != NULL && sctls_bytes_have_nul(key_file, key_length))) {
+      failure = SCTLS_ERROR_SETUP;
+      goto fail;
+    }
+  }
+  switch (sctls_alpn_wire(alpn_csv, alpn_csv_length, &alpn_wire, &alpn_length)) {
+  case 1:
+    break;
+  case 0:
+    failure = SCTLS_ERROR_SETUP;
+    goto fail;
+  default:
+    failure = SCTLS_ERROR_ALLOCATION;
+    goto fail;
+  }
+  switch (sctls_hs_suites_string(suites, suites_length, &suites_string)) {
+  case 1:
+    break;
+  case 0:
+    failure = SCTLS_ERROR_SETUP;
+    goto fail;
+  default:
+    failure = SCTLS_ERROR_ALLOCATION;
+    goto fail;
+  }
+
+  ctx = SSL_CTX_new(role_server ? TLS_server_method() : TLS_client_method());
+  if (ctx == NULL) {
+    failure = SCTLS_ERROR_ALLOCATION;
+    goto fail;
+  }
+  if (SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1
+      || SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) != 1) {
+    failure = SCTLS_ERROR_SETUP;
+    goto fail;
+  }
+  if (role_server) {
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+  } else {
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+  }
+  SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_TICKET);
+  SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+  /* No NewSessionTicket or resumption state is exposed; suppress ticket issuance, the legacy
+     session_ticket ClientHello extension, and caching. */
+  (void)SSL_CTX_set_num_tickets(ctx, 0);
+  SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+  if (SSL_CTX_set_ciphersuites(ctx, suites_string) != 1) {
+    failure = SCTLS_ERROR_SETUP;
+    goto fail;
+  }
+  if (!sctls_load_credentials(ctx, ca_file, local_cert_file, local_key_file, &failure)) {
+    goto fail;
+  }
+
+  session = calloc(1, sizeof *session);
+  remembered = malloc(host_length + 1);
+  local_ext = malloc(ext_length > 0 ? ext_length : 1);
+  if (session == NULL || remembered == NULL || local_ext == NULL) {
+    failure = SCTLS_ERROR_ALLOCATION;
+    goto fail;
+  }
+  if (ext_length > 0) {
+    memcpy(local_ext, ext_data, ext_length);
+  }
+  memcpy(remembered, host, host_length + 1);
+  if (role_server) {
+    SSL_CTX_set_alpn_select_cb(ctx, sctls_hs_alpn_select, session);
+  }
+
+  ssl = SSL_new(ctx);
+  if (ssl == NULL) {
+    failure = SCTLS_ERROR_ALLOCATION;
+    goto fail;
+  }
+  if (role_server) {
+    SSL_set_accept_state(ssl);
+  } else {
+    SSL_set_connect_state(ssl);
+    if (post_handshake_auth != 0) {
+      SSL_set_post_handshake_auth(ssl, 1);
+    }
+    if (!sctls_configure_host_alpn(ssl, host, host_length, alpn_wire, alpn_length)) {
+      failure = SCTLS_ERROR_SETUP;
+      goto fail;
+    }
+  }
+  session->ctx = ctx;
+  session->ssl = ssl;
+  session->host = remembered;
+  remembered = NULL;
+  session->alpn_offer = alpn_wire;
+  session->alpn_offer_length = alpn_length;
+  alpn_wire = NULL;
+  session->local_ext = local_ext;
+  session->local_ext_len = ext_length;
+  local_ext = NULL;
+  session->role = role_server ? SCTLS_HS_ROLE_SERVER : SCTLS_HS_ROLE_CLIENT;
+  session->read_phase = SCTLS_HS_PHASE_PLAINTEXT;
+  session->write_phase = SCTLS_HS_PHASE_PLAINTEXT;
+  session->provided_phase = -1;
+
+  if (SSL_set_quic_tls_cbs(ssl, sctls_hs_dispatch, session) != 1) {
+    failure = SCTLS_ERROR_SETUP;
+    goto fail;
+  }
+  if (SSL_set_quic_tls_transport_params(ssl, session->local_ext, session->local_ext_len) != 1) {
+    failure = SCTLS_ERROR_SETUP;
+    goto fail;
+  }
+  free(suites_string);
+  return sctls_io_ok(sctls_mk_except_ok(lean_box_usize((size_t)session)));
+
+fail:
+  free(suites_string);
+  free(alpn_wire);
+  free(remembered);
+  free(local_ext);
+  if (session != NULL) {
+    free(session->host);
+    free(session->alpn_offer);
+    free(session->local_ext);
+    free(session);
+  }
+  if (ssl != NULL) {
+    SSL_free(ssl);
+  }
+  if (ctx != NULL) {
+    SSL_CTX_free(ctx);
+  }
+  if (role_server) {
+    if (failure == SCTLS_ERROR_CLIENT_CERTIFICATE) {
+      return sctls_hs_io_direct_error(SCTLS_HS_ERROR_SERVER_CERTIFICATE);
+    }
+    if (failure == SCTLS_ERROR_CLIENT_KEY) {
+      return sctls_hs_io_direct_error(SCTLS_HS_ERROR_SERVER_KEY);
+    }
+    if (failure == SCTLS_ERROR_CLIENT_KEY_CHECK) {
+      return sctls_hs_io_direct_error(SCTLS_HS_ERROR_SERVER_KEY_CHECK);
+    }
+  }
+  return sctls_hs_io_refused(failure, 0, 0);
+}
+
+/*! ## Feed handshake message bytes at a TLS phase
+
+The phase must match the handshake's current read phase and cannot be `early` before 0-RTT exists; an
+inconsistent phase is refused as `handshake` without ending the session or queueing bytes. Each phase's framing
+state is updated across feed chunk boundaries; an application-phase KeyUpdate message type terminally refuses
+with the distinct `keyUpdate` error. */
+LEAN_EXPORT lean_object *sctls_hs_feed(size_t handle, size_t phase, b_lean_obj_arg bytes) {
+  sctls_hs_session *session = (sctls_hs_session *)handle;
+  if (session->key_update_terminal) {
+    return sctls_hs_io_key_update();
+  }
+  if (phase > 3 || phase == SCTLS_HS_PHASE_EARLY
+      || phase != (size_t)session->read_phase) {
+    return sctls_hs_refusal(session, SCTLS_ERROR_HANDSHAKE);
+  }
+  size_t length = lean_sarray_size(bytes);
+  const unsigned char *data = lean_sarray_cptr(bytes);
+  if (sctls_hs_frame_bytes(&session->frame[phase], (unsigned char)phase, data, length)) {
+    session->failed = 1;
+    session->key_update_terminal = 1;
+    return sctls_hs_io_key_update();
+  }
+  if (!sctls_hs_push_input(session, (unsigned char)phase, data, length)) {
+    session->internal_error = SCTLS_ERROR_ALLOCATION;
+    return sctls_hs_refusal(session, SCTLS_ERROR_ALLOCATION);
+  }
+  return sctls_hs_io_ok_unit();
+}
+
+/*! ## Drive the handshake
+
+Runs one non-blocking handshake step, or processes post-handshake messages after completion. Callbacks queue
+outbound message chunks, secrets, and the completion event. A refusal is returned once with the last outbound
+alert code; its session becomes terminal for protocol calls. */
+LEAN_EXPORT lean_object *sctls_hs_drive(size_t handle) {
+  sctls_hs_session *session = (sctls_hs_session *)handle;
+  if (session->key_update_terminal) {
+    return sctls_hs_io_key_update();
+  }
+  ERR_clear_error();
+  if (!session->complete) {
+    int result = SSL_do_handshake(session->ssl);
+    if (result == 1) {
+      return sctls_hs_finish_handshake(session);
+    }
+    int error = SSL_get_error(session->ssl, result);
+    if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE
+        || error == SSL_ERROR_WANT_CLIENT_HELLO_CB || error == SSL_ERROR_WANT_X509_LOOKUP
+        || error == SSL_ERROR_WANT_RETRY_VERIFY) {
+      if (session->internal_error != 0) {
+        unsigned tag = (unsigned)session->internal_error;
+        session->failed = 1;
+        return sctls_hs_refusal(session, tag);
+      }
+      return sctls_hs_io_ok_unit();
+    }
+    int peer_required = 0;
+    unsigned failure = sctls_hs_classify_failure(session, &peer_required);
+    session->failed = 1;
+    if (peer_required) {
+      return sctls_hs_io_peer_required(session);
+    }
+    return sctls_hs_refusal(session, failure);
+  }
+
+  int result = SSL_read(session->ssl, NULL, 0);
+  if (result > 0) {
+    return sctls_hs_io_ok_unit();
+  }
+  int error = SSL_get_error(session->ssl, result);
+  if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE
+      || error == SSL_ERROR_ZERO_RETURN) {
+    if (session->internal_error != 0) {
+      unsigned tag = (unsigned)session->internal_error;
+      session->failed = 1;
+      return sctls_hs_refusal(session, tag);
+    }
+    return sctls_hs_io_ok_unit();
+  }
+  int peer_required = 0;
+  unsigned failure = sctls_hs_classify_failure(session, &peer_required);
+  session->failed = 1;
+  if (peer_required) {
+    return sctls_hs_io_peer_required(session);
+  }
+  return sctls_hs_refusal(session, failure);
+}
+
+/*! ## Copy and clear queued handshake events
+
+Builds `Event.output`, `Event.secret`, and `Event.complete` values from the native queue in order. Layouts match
+the Lean declarations: `Secret` stores `bytes` as object field 0 and the three unboxed enumeration fields as
+scalar bytes after it; `Complete` stores `alpn` and `extensionPayload` as object fields 0 and 1 and `suite` as a
+scalar byte after them; `Event` holds its payload as object field 0. */
+LEAN_EXPORT lean_object *sctls_hs_drain(size_t handle) {
+  sctls_hs_session *session = (sctls_hs_session *)handle;
+  lean_object *events = lean_mk_empty_array();
+  sctls_hs_event *event = session->ev_head;
+  session->ev_head = NULL;
+  session->ev_tail = NULL;
+  while (event != NULL) {
+    sctls_hs_event *next = event->next;
+    lean_object *lean_event;
+    if (event->kind == SCTLS_HS_EVENT_OUTPUT) {
+      lean_event = lean_alloc_ctor(SCTLS_HS_EVENT_OUTPUT, 1, 1);
+      lean_ctor_set(lean_event, 0, sctls_mk_byte_array(event->data, event->len));
+      lean_ctor_set_uint8(lean_event, sizeof(void*) * 1, event->phase);
+    } else if (event->kind == SCTLS_HS_EVENT_SECRET) {
+      lean_object *secret = lean_alloc_ctor(0, 1, 3);
+      lean_ctor_set(secret, 0, sctls_mk_byte_array(event->data, event->len));
+      lean_ctor_set_uint8(secret, sizeof(void*) * 1, event->phase);
+      lean_ctor_set_uint8(secret, sizeof(void*) * 1 + 1, event->direction);
+      lean_ctor_set_uint8(secret, sizeof(void*) * 1 + 2, event->suite);
+      lean_event = lean_alloc_ctor(SCTLS_HS_EVENT_SECRET, 1, 0);
+      lean_ctor_set(lean_event, 0, secret);
+    } else {
+      lean_object *complete = lean_alloc_ctor(0, 2, 1);
+      lean_ctor_set(complete, 0, lean_mk_string_from_bytes((const char *)event->data, event->len));
+      lean_object *extension;
+      if (event->ext_present) {
+        extension = lean_alloc_ctor(1, 1, 0);
+        lean_ctor_set(extension, 0, sctls_mk_byte_array(event->ext_data, event->ext_len));
+      } else {
+        extension = lean_box(0);
+      }
+      lean_ctor_set(complete, 1, extension);
+      lean_ctor_set_uint8(complete, sizeof(void*) * 2, event->suite);
+      lean_event = lean_alloc_ctor(SCTLS_HS_EVENT_COMPLETE, 1, 0);
+      lean_ctor_set(lean_event, 0, complete);
+    }
+    events = lean_array_push(events, lean_event);
+    free(event->data);
+    free(event->ext_data);
+    free(event);
+    event = next;
+  }
+  return sctls_io_ok(events);
+}
+
+/*! ## Discard queued handshake state
+
+Clears queued events and input immediately and marks the session aborted. The native objects remain allocated
+until `sctls_hs_free`. */
+LEAN_EXPORT lean_object *sctls_hs_abort(size_t handle) {
+  sctls_hs_session *session = (sctls_hs_session *)handle;
+  if (session != NULL) {
+    session->aborted = 1;
+    sctls_hs_clear_events(session);
+    sctls_hs_clear_inputs(session);
+  }
+  return sctls_io_unit();
+}
+
+/*! ## Release the handshake session
+
+Frees every queue, the session object, its OpenSSL context and SSL object, and the remembered name, ALPN wire
+offer, local extension payload, and peer extension payload. This is the only release of a handshake session. */
+LEAN_EXPORT lean_object *sctls_hs_free(size_t handle) {
+  sctls_hs_session *session = (sctls_hs_session *)handle;
+  if (session != NULL) {
+    sctls_hs_clear_events(session);
+    sctls_hs_clear_inputs(session);
+    if (session->ssl != NULL) {
+      SSL_free(session->ssl);
+    }
+    if (session->ctx != NULL) {
+      SSL_CTX_free(session->ctx);
+    }
+    free(session->host);
+    free(session->alpn_offer);
+    free(session->local_ext);
+    free(session->peer_ext_data);
     free(session);
   }
   return sctls_io_unit();

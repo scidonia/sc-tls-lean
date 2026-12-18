@@ -2,16 +2,18 @@ module
 
 public import Tls.Config
 public import Tls.Session
+public import Tls.Handshake
 
 /-!
-The `Tls` root module: one OpenSSL session bridge and the runtime-free session that drives it.
+The `Tls` root module: one OpenSSL session bridge and the runtime-free sessions that drive it.
 
 Importing `Tls` brings in the whole public API: `Tls.Config` names the verified peer identity, the
-optional trust anchor, and the ALPN offer, and `Tls.Session` is the handle that handshakes, feeds,
-reads, writes, and shuts down. The import pulls in no concurrency runtime — no `LeanIn`, no
-`Std.Async`, and no pump — so the same session runs under a single-threaded carrier, a thread-pool
-executor, or plain blocking `IO`. The caller keeps its socket; the session performs no transport
-I/O.
+optional trust anchor, and the ALPN offer; `Tls.Session` is the handle that handshakes, feeds, reads,
+writes, and shuts down a TLS record stream; and `Tls.Handshake` is the record-free TLS 1.3 handshake
+session that exports phase-tagged handshake message bytes, per-direction traffic secrets, and the
+opaque extension 0x39 payload. The import pulls in no concurrency runtime — no `LeanIn`, no
+`Std.Async`, and no pump — so the same sessions run under a single-threaded carrier, a thread-pool
+executor, or plain blocking `IO`. The caller keeps its transport; the sessions perform no I/O.
 -/
 
 public section

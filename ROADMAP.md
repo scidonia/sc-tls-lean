@@ -2,14 +2,15 @@
 
 ## What this is
 
-A TLS package that owns one OpenSSL session bridge and a runtime-free session, so that any Lean
+A TLS package that owns one OpenSSL session bridge and runtime-free sessions, so that any Lean
 runtime — a single-threaded carrier, a thread-pool executor, or plain blocking `IO` — can drive a
-verified TLS stream without owning the crypto.
+verified TLS stream or a record-free TLS 1.3 handshake without owning the crypto.
 
-The package is the extraction of two implementations that share one design today:
+The record-stream session is the extraction of two implementations that share one design today:
 `leanin/c/tls.c` with `LeanIn/Net/Tls.lean`, and `nats-lean/packages/transport-tls`. Both are an
 OpenSSL session driven over memory BIOs: no socket, no callback into Lean, every call
-non-blocking.
+non-blocking. The record-free handshake session is a second runtime-free session over the same
+bridge and verification policy.
 
 ## Decisions
 
@@ -24,8 +25,16 @@ non-blocking.
   `Std.Async`. Each runtime's pump lives with that runtime; `examples/blocking/` is a reference
   pump over plain `IO` and is the proof that the session has no hidden runtime dependency.
 - **Module namespace `Tls`**, so that no consumer owns the name.
-- **Client mode only** for now. The bridge is structured so server mode can be added without
-  changing the session API.
+- **Client mode only** for `Tls.Session` for now. The record-stream session is structured so server mode
+  can be added without changing the session API.
+- **Record-free handshake session.** `Tls.Handshake` exposes a TLS 1.3 handshake session for a
+  transport that carries its own record protection. It has client and server roles, no TLS record
+  layer, and no socket, BIO, or application I/O. It exchanges phase-tagged handshake message bytes
+  (`plaintext`, `early`, `handshake`, `application`), exports per-direction traffic secrets with
+  the negotiated cipher suite, and reports the peer's opaque extension-0x39 payload only on
+  authenticated completion. `Tls.Handshake` requires TLS 1.3 and OpenSSL 3.5.0 or later, shares
+  `Tls.Config` verification policy and `Tls.Error` classification with `Tls.Session`, and adds
+  server-role identity errors.
 - **Evidence.** Where a profile would normally require a behavior contract, a new repository has
   no pre-fix behavior to fail against. Such an item states that and proves its outcome with
   executable checks, kernel-checked invariant modules, and conformance against independent peers.
@@ -92,6 +101,87 @@ send out", so a pump never blocks. Concurrency contract: a caller serialises cal
 session; it may use one direction at a time per session, and `Policy` states when a stream ends
 cleanly and when it is truncated.
 
+### Record-free handshake session
+
+`Tls.Handshake` is the TLS 1.3-only handshake session in `Tls/Handshake.lean`; `README.md`
+documents its caller contract. Its public surface is:
+
+```lean
+namespace Tls.Handshake
+
+inductive Phase where
+  | plaintext
+  | early
+  | handshake
+  | application
+inductive Role where
+  | client
+  | server
+inductive Direction where
+  | clientToServer
+  | serverToClient
+inductive CipherSuite where
+  | aes128GcmSha256
+  | chacha20Poly1305Sha256
+  | aes256GcmSha384
+
+structure Secret where
+  phase : Phase
+  direction : Direction
+  suite : CipherSuite
+  bytes : ByteArray
+
+structure Complete where
+  alpn : String
+  suite : CipherSuite
+  extensionPayload : Option ByteArray
+
+inductive Event where
+  | output (phase : Phase) (bytes : ByteArray)
+  | secret (secret : Secret)
+  | complete (complete : Complete)
+
+inductive Error where
+  | refused (error : Tls.Error) (alert : Option UInt8)
+  | keyUpdate
+  | serverCertificate
+  | serverKey
+  | serverKeyCheck
+  | peerCertificateRequired (alert : Option UInt8)
+
+def Error.alert? : Error → Option UInt8
+
+structure Config where
+  tls : Tls.Config
+  role : Role := .client
+  cipherSuites : Array CipherSuite := #[.aes128GcmSha256, .chacha20Poly1305Sha256]
+  extensionPayload : ByteArray := ByteArray.empty
+  serverCertFile : Option String := none
+  serverKeyFile : Option String := none
+
+opaque Session : Type
+
+def new (cfg : Config) : IO (Except Error Session)
+def feed (s : Session) (phase : Phase) (bytes : ByteArray) : IO (Except Error Unit)
+def drive (s : Session) : IO (Except Error Unit)
+def drain (s : Session) : IO (Array Event)
+def abort (s : Session) : IO Unit
+def free (s : Session) : IO Unit
+```
+
+Both roles require TLS 1.3 and a nonempty `tls.alpn`; `cipherSuites` defaults to
+AES-128-GCM-SHA256 then CHACHA20-POLY1305-SHA256, and an empty list is refused `setup`. The client
+role verifies `tls.host` and carries an optional client identity pair. The server role requires
+`serverCertFile` and `serverKeyFile` and verifies the client certificate fail-closed against the
+platform trust store plus `tls.caFile`, with no hostname check, ignoring `tls.host` and
+`tls.postHandshakeAuth`. Sessions exchange phase-tagged `Event.output` fragments with no TLS record
+headers, export per-direction `Event.secret` values, and emit the single authenticated
+`Event.complete` carrying the negotiated ALPN, cipher suite, and peer extension-0x39 payload.
+`Error.refused` pairs a `Tls.Error` with the last outbound alert code, `Error.keyUpdate` is the
+distinct terminal application-phase KeyUpdate refusal, and the server-role identity refusals and
+`peerCertificateRequired` are separate constructors. `abort` clears queued events and makes further
+protocol calls fail; `free` is the only and idempotent native release.
+
 ## Release plan
 
 Version 0.4.0 closes the two open issues. `#10` adds an optional client identity so a session can
@@ -124,7 +214,8 @@ land in that order.
 
 The HTTP client (`sc-http-lean`) consumes this package in both of its runtime adapters for
 `https`. `sc-http-lean#60` is blocked on the client identity seam and pins the release tag that
-carries it. That work is not an item of this roadmap.
+carries it. That work is not an item of this roadmap. A transport that carries its own record
+protection consumes the record-free `Tls.Handshake` session instead of `Tls.Session`.
 
 ```json
 {

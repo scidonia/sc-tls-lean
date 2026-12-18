@@ -125,6 +125,7 @@
 import Std.Async.TCP
 import Std.Async.Timer
 import Tls.Session
+import Tls.Handshake
 
 /-! ## The bridge interface
 
@@ -295,6 +296,29 @@ private structure Options where
   expectedRequest : Option String := none
   /-- The complete early response the buffered-response peer was configured to send. -/
   bufferedResponse : Option String := none
+  /-- A second handshake peer port for a same-run control or a second suite configuration. -/
+  peerPort2 : Option String := none
+  /-- The untrusted-certificate handshake peer for the verification-refusal and lifecycle cases. -/
+  peerPortUntrusted : Option String := none
+  /-- The independent peer's keylog file, and the second suite run's keylog file. -/
+  keylog : Option String := none
+  keylogAlt : Option String := none
+  /-- The alert code the independent reference client produced for an untrusted chain or a hostname mismatch. -/
+  untrustedAlert : Option String := none
+  hostnameAlert : Option String := none
+  /-- The exact extension-0x39 payload the handshake peer was configured to send, in hexadecimal. -/
+  fixtureExt : Option String := none
+  /-- The local server certificate and key paths a server-role case configures. -/
+  serverCert : Option String := none
+  serverKey : Option String := none
+  /-- Present, nonempty malformed server certificate and key files. -/
+  serverBadCert : Option String := none
+  serverBadKey : Option String := none
+  /-- A third handshake peer port for a same-run server control. -/
+  peerPort3 : Option String := none
+  /-- The reference server alert codes for a missing or untrusted client identity. -/
+  peerCertRequiredAlert : Option String := none
+  clientUntrustedAlert : Option String := none
 
 /-- The peer identity the suite asks for unless a case names another; the fixture certificate must carry this
     DNS name. -/
@@ -562,6 +586,34 @@ private partial def parseOptions (args : List String) (options : Options) :
         parseOptions rest { options with expectedRequest := some value }
       else if flag == "--buffered-response" then
         parseOptions rest { options with bufferedResponse := some value }
+      else if flag == "--peer-port-2" then
+        parseOptions rest { options with peerPort2 := some value }
+      else if flag == "--peer-port-untrusted" then
+        parseOptions rest { options with peerPortUntrusted := some value }
+      else if flag == "--keylog" then
+        parseOptions rest { options with keylog := some value }
+      else if flag == "--keylog-alt" then
+        parseOptions rest { options with keylogAlt := some value }
+      else if flag == "--untrusted-alert" then
+        parseOptions rest { options with untrustedAlert := some value }
+      else if flag == "--hostname-alert" then
+        parseOptions rest { options with hostnameAlert := some value }
+      else if flag == "--fixture-ext" then
+        parseOptions rest { options with fixtureExt := some value }
+      else if flag == "--server-cert" then
+        parseOptions rest { options with serverCert := some value }
+      else if flag == "--server-key" then
+        parseOptions rest { options with serverKey := some value }
+      else if flag == "--server-bad-cert" then
+        parseOptions rest { options with serverBadCert := some value }
+      else if flag == "--server-bad-key" then
+        parseOptions rest { options with serverBadKey := some value }
+      else if flag == "--peer-port-3" then
+        parseOptions rest { options with peerPort3 := some value }
+      else if flag == "--peer-cert-required-alert" then
+        parseOptions rest { options with peerCertRequiredAlert := some value }
+      else if flag == "--client-untrusted-alert" then
+        parseOptions rest { options with clientUntrustedAlert := some value }
       else
         throw s!"unknown argument {flag}"
 
@@ -2495,6 +2547,3306 @@ private def caseS16Fallback (options : Options) : IO CaseResult := do
         finally
           Tls.Session.free session
 
+/-! ## Record-free handshake contract helpers -/
+
+private def describeHandshakeError : Tls.Handshake.Error → String
+  | .refused error alert =>
+      let alertText := match alert with
+        | none => "none"
+        | some code => toString code.toNat
+      s!"refused({describeSessionError error}, alert={alertText})"
+  | .keyUpdate => "keyUpdate"
+  | .serverCertificate => "serverCertificate"
+  | .serverKey => "serverKey"
+  | .serverKeyCheck => "serverKeyCheck"
+  | .peerCertificateRequired alert =>
+      let alertText := match alert with
+        | none => "none"
+        | some code => toString code.toNat
+      s!"peerCertificateRequired(alert={alertText})"
+
+private def handshakePhaseTag : Tls.Handshake.Phase → UInt8
+  | .plaintext => 0
+  | .early => 1
+  | .handshake => 2
+  | .application => 3
+
+private def phaseFromTag? (tag : UInt8) : Option Tls.Handshake.Phase :=
+  match tag.toNat with
+  | 0 => some .plaintext
+  | 1 => some .early
+  | 2 => some .handshake
+  | 3 => some .application
+  | _ => none
+
+private def phaseRank : Tls.Handshake.Phase → Nat
+  | .plaintext => 0
+  | .early => 1
+  | .handshake => 2
+  | .application => 3
+
+private def hexChar (value : Nat) : Char :=
+  if value < 10 then Char.ofNat (48 + value) else Char.ofNat (87 + value)
+
+private def encodeHex (bytes : ByteArray) : String :=
+  String.ofList (bytes.toList.flatMap (fun byte =>
+    let value := byte.toNat
+    [hexChar (value / 16), hexChar (value % 16)]))
+
+private def byteArrayEq (a b : ByteArray) : Bool := a.toList == b.toList
+
+private def decodeHexValue (text : String) : Except String ByteArray := decodeHex text
+
+private def portOfOption (text : Option String) (what : String) : Except String UInt16 := do
+  let some text := text
+    | throw s!"this case needs {what}"
+  let some number := text.toNat?
+    | throw s!"{what} is not a number: {text}"
+  if number > 65535 then
+    throw s!"{what} is out of range: {text}"
+  pure (UInt16.ofNat number)
+
+private def frameBytes (kind : Char) (phase : UInt8) (payload : ByteArray) : ByteArray :=
+  let length := payload.size
+  let header := ByteArray.mk #[
+    UInt8.ofNat kind.toNat,
+    phase,
+    UInt8.ofNat ((length / 16777216) % 256),
+    UInt8.ofNat ((length / 65536) % 256),
+    UInt8.ofNat ((length / 256) % 256),
+    UInt8.ofNat (length % 256)]
+  header ++ payload
+
+private structure Wire where
+  peer : Peer
+  buffer : IO.Ref ByteArray
+
+private def openWire (portText : Option String) (what : String) : IO (Except String Wire) := do
+  match portOfOption portText what with
+  | .error message => return .error message
+  | .ok port => do
+      let peer ← try
+          connectPeer port
+        catch error =>
+          return .error s!"could not connect to {what}: {error}"
+      let buffer ← IO.mkRef ByteArray.empty
+      pure (.ok { peer := peer, buffer := buffer })
+
+private def withWireResult {α : Type} (portText : Option String) (what : String)
+    (body : Wire → IO (Except String α)) : IO (Except String α) := do
+  match ← openWire portText what with
+  | .error message => return .error message
+  | .ok wire =>
+      try
+        body wire
+      finally
+        try wire.peer.shutdown catch _ => pure ()
+
+private def wireSend (wire : Wire) (kind : Char) (phase : UInt8 := 0)
+    (payload : ByteArray := ByteArray.empty) : IO Unit := do
+  wire.peer.send (frameBytes kind phase payload)
+
+private structure Frame where
+  kind : Char
+  phase : UInt8
+  payload : ByteArray
+
+private partial def readFrame (wire : Wire) (fuel : Nat) : IO (Option Frame) := do
+  if fuel = 0 then
+    throw (IO.userError "the peer sent an unterminated frame")
+  let buffer ← wire.buffer.get
+  if buffer.size >= 6 then
+    let kind := Char.ofNat (buffer.get! 0).toNat
+    let phase := buffer.get! 1
+    let length := (buffer.get! 2).toNat * 16777216 + (buffer.get! 3).toNat * 65536 +
+      (buffer.get! 4).toNat * 256 + (buffer.get! 5).toNat
+    if buffer.size >= 6 + length then
+      let payload := buffer.extract 6 (6 + length)
+      wire.buffer.set (buffer.extract (6 + length) buffer.size)
+      pure (some { kind := kind, phase := phase, payload := payload })
+    else
+      match ← wire.peer.recv with
+      | none =>
+          if buffer.isEmpty then pure none
+          else throw (IO.userError "the peer closed the connection mid-frame")
+      | some chunk =>
+          wire.buffer.set (buffer ++ chunk)
+          readFrame wire (fuel - 1)
+  else
+    match ← wire.peer.recv with
+    | none =>
+        if buffer.isEmpty then pure none
+        else throw (IO.userError "the peer closed the connection mid-frame header")
+    | some chunk =>
+        wire.buffer.set (buffer ++ chunk)
+        readFrame wire (fuel - 1)
+
+private def joinWith (separator : String) : List String → String
+  | [] => ""
+  | [value] => value
+  | value :: rest => value ++ separator ++ joinWith separator rest
+
+private def decodeReport (payload : ByteArray) : Except String (String × String) := do
+  let text ← match String.fromUTF8? payload with
+    | some text => pure text
+    | none => throw "the peer sent a report line that is not valid UTF-8"
+  match text.splitOn "=" with
+  | key :: rest =>
+      if rest.isEmpty then throw s!"the peer report has no '=': {text}"
+      pure (key, joinWith "=" rest)
+  | [] => throw "the peer sent an empty report line"
+
+private def reportFirst (reports : List (String × String)) (key : String) : Option String :=
+  match reports.find? (fun entry => entry.1 == key) with
+  | some entry => some entry.2
+  | none => none
+
+private def reportAll (reports : List (String × String)) (key : String) : List String :=
+  reports.filterMap (fun entry => if entry.1 == key then some entry.2 else none)
+
+private def reportNat (reports : List (String × String)) (key : String) : Except String Nat := do
+  let some value := reportFirst reports key
+    | throw s!"the peer report has no {key}"
+  match value.toNat? with
+  | some number => pure number
+  | none => throw s!"the peer report {key} is not a number: {value}"
+
+private def reportHexBytes (reports : List (String × String)) (key : String) : Except String ByteArray := do
+  let value := (reportFirst reports key).getD ""
+  decodeHexValue value
+
+private def parseMessageLogEntry (text : String) : Except String (Nat × Nat × Nat) := do
+  match text.splitOn ":" with
+  | [phaseText, typeText, lengthText] =>
+      match phaseText.toNat?, typeText.toNat?, lengthText.toNat? with
+      | some phase, some msgType, some length => pure (phase, msgType, length)
+      | _, _, _ => throw s!"unparsable peer message record {text}"
+  | _ => throw s!"unparsable peer message record {text}"
+
+private partial def decodeMessageLog (entries : List String) (accumulator : List (Nat × Nat × Nat)) :
+    Except String (List (Nat × Nat × Nat)) := do
+  match entries with
+  | [] => pure accumulator
+  | entry :: rest =>
+      let parsed ← parseMessageLogEntry entry
+      decodeMessageLog rest (accumulator ++ [parsed])
+
+private def reportMessageLog (reports : List (String × String)) (key : String) :
+    Except String (List (Nat × Nat × Nat)) :=
+  decodeMessageLog (reportAll reports key) []
+
+private def phaseNum : Tls.Handshake.Phase → Nat
+  | .plaintext => 0
+  | .early => 1
+  | .handshake => 2
+  | .application => 3
+
+private partial def parseHandshakeStreamAt (phase : Tls.Handshake.Phase) (bytes : ByteArray)
+    (offset : Nat) (accumulator : List (Tls.Handshake.Phase × Nat × Nat)) :
+    Except String (List (Tls.Handshake.Phase × Nat × Nat)) := do
+  if offset == bytes.size then
+    pure accumulator
+  else if bytes.size - offset < 4 then
+    throw s!"phase {phaseNum phase}: {bytes.size - offset} trailing byte(s) do not complete a TLS handshake header"
+  else
+    let msgType := (bytes.get! offset).toNat
+    let length := (bytes.get! (offset + 1)).toNat * 65536 + (bytes.get! (offset + 2)).toNat * 256 +
+      (bytes.get! (offset + 3)).toNat
+    if offset + 4 + length > bytes.size then
+      throw s!"phase {phaseNum phase}: declared message length {length} exceeds the {bytes.size - offset - 4} remaining byte(s)"
+    else
+      parseHandshakeStreamAt phase bytes (offset + 4 + length)
+        (accumulator ++ [(phase, msgType, length)])
+
+private def parseHandshakeStream (phase : Tls.Handshake.Phase) (bytes : ByteArray) :
+    Except String (List (Tls.Handshake.Phase × Nat × Nat)) :=
+  parseHandshakeStreamAt phase bytes 0 []
+
+private def parseOutputsByPhase (outputs : List (Tls.Handshake.Phase × ByteArray)) :
+    Except String (List (Tls.Handshake.Phase × Nat × Nat)) := do
+  let phases : List Tls.Handshake.Phase := [.plaintext, .early, .handshake, .application]
+  let rec go (remaining : List Tls.Handshake.Phase)
+      (accumulator : List (Tls.Handshake.Phase × Nat × Nat)) :
+      Except String (List (Tls.Handshake.Phase × Nat × Nat)) := do
+    match remaining with
+    | [] => pure accumulator
+    | phase :: rest =>
+        let parts := outputs.filterMap (fun (p, bytes) => if p == phase then some bytes else none)
+        let joined := parts.foldl ByteArray.append ByteArray.empty
+        if joined.isEmpty then
+          go rest accumulator
+        else do
+          let messages ← parseHandshakeStream phase joined
+          go rest (accumulator ++ messages)
+  go phases []
+
+private def outputChunks (events : Array Tls.Handshake.Event) :
+    List (Tls.Handshake.Phase × ByteArray) :=
+  events.toList.filterMap (fun event =>
+    match event with
+    | .output phase bytes => some (phase, bytes)
+    | _ => none)
+
+private def secretEvents (events : Array Tls.Handshake.Event) : List Tls.Handshake.Secret :=
+  events.toList.filterMap (fun event =>
+    match event with
+    | .secret secret => some secret
+    | _ => none)
+
+private def completeEvents (events : Array Tls.Handshake.Event) : List Tls.Handshake.Complete :=
+  events.toList.filterMap (fun event =>
+    match event with
+    | .complete complete => some complete
+    | _ => none)
+
+private def nonDecreasingRanks : List Nat → Bool
+  | first :: second :: rest => first <= second && nonDecreasingRanks (second :: rest)
+  | _ => true
+
+private def checkOutputOrder (events : Array Tls.Handshake.Event) : Except String Unit := do
+  let chunks := outputChunks events
+  if chunks.isEmpty then
+    throw "no Event.output chunk was drained"
+  if chunks.any (fun (_, bytes) => bytes.isEmpty) then
+    throw "an Event.output chunk carried no bytes"
+  if chunks.any (fun (phase, _) => phase == .early) then
+    throw "an outbound chunk was tagged with the early phase"
+  let ranks := chunks.map (fun (phase, _) => phaseRank phase)
+  if !nonDecreasingRanks ranks then
+    throw s!"outbound chunk phases are out of TLS phase order: {ranks}"
+  let mut completeSeen := false
+  for event in events do
+    match event with
+    | .complete _ => completeSeen := true
+    | .output .application _ =>
+        if !completeSeen then
+          throw "an application-phase output chunk appeared before completion"
+    | _ => pure ()
+
+private def concatByPhase (outputs : List (Tls.Handshake.Phase × ByteArray))
+    (phase : Tls.Handshake.Phase) : ByteArray :=
+  (outputs.filterMap (fun (p, bytes) => if p == phase then some bytes else none))
+    |>.foldl ByteArray.append ByteArray.empty
+
+private def parseClientHelloKind (bytes : ByteArray) : Except String Nat := do
+  if bytes.size < 4 then
+    throw "the ClientHello stream is shorter than a handshake header"
+  if bytes.get! 0 != 1 then
+    throw s!"the plaintext output starts with handshake type {(bytes.get! 0).toNat}, not ClientHello (1)"
+  let length := (bytes.get! 1).toNat * 65536 + (bytes.get! 2).toNat * 256 + (bytes.get! 3).toNat
+  if 4 + length > bytes.size then
+    throw "the ClientHello body is truncated"
+  pure length
+
+private def readU8 (bytes : ByteArray) (offset : Nat) : Except String UInt8 :=
+  if offset < bytes.size then
+    pure (bytes.get! offset)
+  else
+    throw s!"the ClientHello ended before byte {offset}"
+
+private def readU16 (bytes : ByteArray) (offset : Nat) : Except String Nat := do
+  let high ← readU8 bytes offset
+  let low ← readU8 bytes (offset + 1)
+  pure (high.toNat * 256 + low.toNat)
+
+private partial def clientHelloAlpn (bytes : ByteArray) : Except String (List String) := do
+  let bodyLength ← parseClientHelloKind bytes
+  let body := bytes.extract 4 (4 + bodyLength)
+  if body.size < 35 then
+    throw "the ClientHello body is too short"
+  let sessionLength := (← readU8 body 34).toNat
+  let cipherOffset := 35 + sessionLength
+  let cipherLength ← readU16 body cipherOffset
+  let compressionOffset := cipherOffset + 2 + cipherLength
+  let compressionLength := (← readU8 body compressionOffset).toNat
+  let extensionsOffset := compressionOffset + 1 + compressionLength
+  let extensionsLength ← readU16 body extensionsOffset
+  let mut offset := extensionsOffset + 2
+  let extensionsEnd := offset + extensionsLength
+  if extensionsEnd > body.size then
+    throw "the ClientHello extension block is truncated"
+  let mut protocols : List String := []
+  while offset + 4 <= extensionsEnd do
+    let extType ← readU16 body offset
+    let extLength ← readU16 body (offset + 2)
+    offset := offset + 4
+    if offset + extLength > extensionsEnd then
+      throw "a ClientHello extension overruns the extension block"
+    if extType == 16 then
+      let listLength ← readU16 body offset
+      let mut inner := offset + 2
+      let listEnd := inner + listLength
+      if listEnd > offset + extLength then
+        throw "the ALPN extension list overruns its extension"
+      while inner < listEnd do
+        let itemLength := (← readU8 body inner).toNat
+        let itemStart := inner + 1
+        if itemStart + itemLength > listEnd then
+          throw "an ALPN protocol item overruns the list"
+        let itemBytes := body.extract itemStart (itemStart + itemLength)
+        match String.fromUTF8? itemBytes with
+        | some protocol => protocols := protocols ++ [protocol]
+        | none => throw "an ALPN protocol item is not valid UTF-8"
+        inner := itemStart + itemLength
+    offset := offset + extLength
+  pure protocols
+
+private def suiteFromReport (reports : List (String × String)) : Except String Tls.Handshake.CipherSuite := do
+  let some value := reportFirst reports "cipher"
+    | throw "the peer report has no cipher"
+  match value with
+  | "1301" => pure .aes128GcmSha256
+  | "1303" => pure .chacha20Poly1305Sha256
+  | "1302" => pure .aes256GcmSha384
+  | other => throw s!"the peer reported an unknown cipher suite {other}"
+
+private def suiteHashLength : Tls.Handshake.CipherSuite → Nat
+  | .aes256GcmSha384 => 48
+  | .aes128GcmSha256 => 32
+  | .chacha20Poly1305Sha256 => 32
+
+private def secretKeylogLabel (secret : Tls.Handshake.Secret) : Except String String :=
+  match secret.phase, secret.direction with
+  | .handshake, .clientToServer => pure "CLIENT_HANDSHAKE_TRAFFIC_SECRET"
+  | .handshake, .serverToClient => pure "SERVER_HANDSHAKE_TRAFFIC_SECRET"
+  | .application, .clientToServer => pure "CLIENT_TRAFFIC_SECRET_0"
+  | .application, .serverToClient => pure "SERVER_TRAFFIC_SECRET_0"
+  | phase, direction =>
+      throw s!"a secret carries unexpected phase {repr phase} and direction {repr direction}"
+
+private def parseKeylog (text : String) : Except String (List (String × ByteArray)) := do
+  let lines := (text.splitOn "\n").filter (fun line => !line.isEmpty)
+  let rec go (remaining : List String) (accumulator : List (String × ByteArray)) :
+      Except String (List (String × ByteArray)) := do
+    match remaining with
+    | [] => pure accumulator
+    | line :: rest =>
+        match line.trimAscii.toString.splitOn " " with
+        | [label, hex] => do
+            let bytes ← decodeHexValue hex
+            go rest (accumulator ++ [(label, bytes)])
+        | _ => throw s!"the keylog line is not '<label> <hex>': {line}"
+  go lines []
+
+private def keylogLookup (entries : List (String × ByteArray)) (label : String) :
+    Except String ByteArray := do
+  match entries.find? (fun entry => entry.1 == label) with
+  | some entry => pure entry.2
+  | none => throw s!"the peer keylog has no {label}"
+
+private def handshakeConfig
+    (host : String) (ca : Option String) (alpn : Array String := #["h2"])
+    (clientCert : Option String := none) (clientKey : Option String := none)
+    (suites : Array Tls.Handshake.CipherSuite := #[.aes128GcmSha256, .chacha20Poly1305Sha256])
+    (extensionPayload : ByteArray := ByteArray.empty) : Tls.Handshake.Config :=
+  { tls := {
+      host := host
+      caFile := ca
+      clientCertFile := clientCert
+      clientKeyFile := clientKey
+      alpn := alpn
+    }
+    cipherSuites := suites
+    extensionPayload := extensionPayload }
+
+private def withHandshakeSession {α : Type} (cfg : Tls.Handshake.Config)
+    (body : Tls.Handshake.Session → IO (Except String α)) : IO (Except String α) := do
+  match ← Tls.Handshake.new cfg with
+  | .error error => return .error s!"session creation was refused: {describeHandshakeError error}"
+  | .ok session =>
+      try
+        body session
+      finally
+        Tls.Handshake.free session
+
+private def expectNewRefusal (cfg : Tls.Handshake.Config) (cause : Tls.Error)
+    (expectNoAlert : Bool := false) : IO (Except String Unit) := do
+  match ← Tls.Handshake.new cfg with
+  | .ok session => do
+      Tls.Handshake.free session
+      pure (.error s!"session creation succeeded, expected refusal {describeSessionError cause}")
+  | .error error =>
+      match error with
+      | .refused actual alert =>
+          if actual != cause then
+            pure (.error s!"session creation refused {describeSessionError actual}, expected {describeSessionError cause}")
+          else if expectNoAlert && alert.isSome then
+            pure (.error s!"session creation refusal carried an alert {describeHandshakeError error}, expected none")
+          else
+            pure (.ok ())
+      | .keyUpdate =>
+          pure (.error "session creation refused with keyUpdate, expected a typed creation refusal")
+      | .serverCertificate | .serverKey | .serverKeyCheck | .peerCertificateRequired _ =>
+          pure (.error s!"session creation refused with {describeHandshakeError error}, expected a typed creation refusal")
+
+private structure HandshakeAudit where
+  events : Array Tls.Handshake.Event
+  reports : List (String × String)
+  error? : Option Tls.Handshake.Error
+  completed : Bool
+  peerComplete : Bool
+  peerFailed : Bool
+  peerClosed : Bool
+  stuck : Bool
+  stuckReason : String
+
+private def driveAndDrain (session : Tls.Handshake.Session) (wire : Wire)
+    (eventsRef : IO.Ref (Array Tls.Handshake.Event)) (completeRef : IO.Ref Bool) :
+    IO (Except Tls.Handshake.Error Unit) := do
+  match ← Tls.Handshake.drive session with
+  | .error error => pure (.error error)
+  | .ok () =>
+      let events ← Tls.Handshake.drain session
+      for event in events do
+        let current ← eventsRef.get
+        eventsRef.set (current.push event)
+        match event with
+        | .output phase bytes => wireSend wire 'M' (handshakePhaseTag phase) bytes
+        | .complete _ => completeRef.set true
+        | .secret _ => pure ()
+      pure (.ok ())
+
+private def feedAndDrive (session : Tls.Handshake.Session) (wire : Wire)
+    (eventsRef : IO.Ref (Array Tls.Handshake.Event)) (completeRef : IO.Ref Bool)
+    (phase : Tls.Handshake.Phase) (bytes : ByteArray) : IO (Except Tls.Handshake.Error Unit) := do
+  match ← Tls.Handshake.feed session phase bytes with
+  | .error error => pure (.error error)
+  | .ok () => driveAndDrain session wire eventsRef completeRef
+
+private partial def feedPayload (session : Tls.Handshake.Session) (wire : Wire)
+    (eventsRef : IO.Ref (Array Tls.Handshake.Event)) (completeRef : IO.Ref Bool)
+    (splitSize : Nat) (phase : Tls.Handshake.Phase) (bytes : ByteArray) :
+    IO (Except Tls.Handshake.Error Unit) := do
+  if bytes.isEmpty then
+    pure (.ok ())
+  else
+    let step := if splitSize == 0 then bytes.size else splitSize
+    let rec go (offset : Nat) : IO (Except Tls.Handshake.Error Unit) := do
+      if offset >= bytes.size then
+        pure (.ok ())
+      else
+        let finish := min bytes.size (offset + step)
+        match ← feedAndDrive session wire eventsRef completeRef phase (bytes.extract offset finish) with
+        | .error error => pure (.error error)
+        | .ok () => go finish
+    go 0
+
+private partial def readTurnWithPending (session : Tls.Handshake.Session) (wire : Wire)
+    (eventsRef : IO.Ref (Array Tls.Handshake.Event)) (completeRef : IO.Ref Bool)
+    (reportsRef : IO.Ref (List (String × String))) (pending : Option Tls.Handshake.Error)
+    (splitSize : Nat) (fuel : Nat) :
+    IO (Option Tls.Handshake.Error × Bool) := do
+  if fuel = 0 then
+    throw (IO.userError "the peer did not finish its turn")
+  match ← readFrame wire 100000 with
+  | none => pure (pending, true)
+  | some frame =>
+      if frame.kind == 'M' then
+        match pending with
+        | some error => readTurnWithPending session wire eventsRef completeRef reportsRef (some error) splitSize (fuel - 1)
+        | none =>
+            match phaseFromTag? frame.phase with
+            | none => throw (IO.userError s!"the peer sent an unknown phase tag {frame.phase}")
+            | some phase =>
+                match ← feedPayload session wire eventsRef completeRef splitSize phase frame.payload with
+                | .error error =>
+                    readTurnWithPending session wire eventsRef completeRef reportsRef (some error) splitSize (fuel - 1)
+                | .ok () =>
+                    readTurnWithPending session wire eventsRef completeRef reportsRef none splitSize (fuel - 1)
+      else if frame.kind == 'R' then
+        match decodeReport frame.payload with
+        | .error message => throw (IO.userError message)
+        | .ok pair => do
+            let reports ← reportsRef.get
+            reportsRef.set (reports ++ [pair])
+            readTurnWithPending session wire eventsRef completeRef reportsRef pending splitSize (fuel - 1)
+      else if frame.kind == 'W' then
+        pure (pending, false)
+      else
+        throw (IO.userError s!"the peer sent an unexpected frame kind '{frame.kind}'")
+
+private def pumpHandshakeWire (session : Tls.Handshake.Session) (wire : Wire) (splitSize : Nat)
+    (turnFuel : Nat) (preTurn : Option (Tls.Handshake.Session → IO (Except String Unit)) := none) :
+    IO (Except String HandshakeAudit) := do
+  let eventsRef ← IO.mkRef (#[] : Array Tls.Handshake.Event)
+  let completeRef ← IO.mkRef false
+  let reportsRef ← IO.mkRef ([] : List (String × String))
+  let buildAudit (error? : Option Tls.Handshake.Error) (peerClosed : Bool) (stuck : Bool)
+      (reason : String) : IO HandshakeAudit := do
+    let events ← eventsRef.get
+    let reports ← reportsRef.get
+    let completed ← completeRef.get
+    let peerComplete := reportFirst reports "complete" == some "1"
+    let peerFailed := reportFirst reports "failed" == some "1"
+    pure {
+      events := events
+      reports := reports
+      error? := error?
+      completed := completed
+      peerComplete := peerComplete
+      peerFailed := peerFailed
+      peerClosed := peerClosed
+      stuck := stuck
+      stuckReason := reason
+    }
+  match ← driveAndDrain session wire eventsRef completeRef with
+  | .error error => return .ok (← buildAudit (some error) false false "")
+  | .ok () =>
+      match preTurn with
+      | some hook =>
+          match ← hook session with
+          | .error message => return .error message
+          | .ok () => pure ()
+      | none => pure ()
+      let rec turns (fuel : Nat) : IO (Option HandshakeAudit) := do
+        if fuel = 0 then
+          return some (← buildAudit none false true "the handshake did not complete within its turn bound")
+        reportsRef.set []
+        wireSend wire 'F' 0 ByteArray.empty
+        let (pending, peerClosed) ← readTurnWithPending session wire eventsRef completeRef
+          reportsRef none splitSize 4096
+        match pending with
+        | some error => return some (← buildAudit (some error) peerClosed false "")
+        | none => pure ()
+        if peerClosed then
+          return some (← buildAudit none true false "")
+        let reports ← reportsRef.get
+        let completed ← completeRef.get
+        let peerComplete := reportFirst reports "complete" == some "1"
+        let peerFailed := reportFirst reports "failed" == some "1"
+        if completed && peerComplete then
+          return some (← buildAudit none false false "")
+        if peerFailed then
+          return some (← buildAudit none false false "")
+        turns (fuel - 1)
+      match ← turns turnFuel with
+      | some audit => return .ok audit
+      | none => return .error "the handshake pump ended without a result"
+
+private partial def requestInjectionLoop (wire : Wire)
+    (reportsRef : IO.Ref (List (String × String))) (accumulator : ByteArray) (fuel : Nat) :
+    IO (ByteArray × List (String × String)) := do
+  if fuel = 0 then
+    throw (IO.userError "the peer did not finish its injection turn")
+  match ← readFrame wire 100000 with
+  | none => throw (IO.userError "the peer closed the connection during its injection turn")
+  | some frame =>
+      if frame.kind == 'M' then
+        if frame.phase != 3 then
+          throw (IO.userError s!"the peer injected a message at phase tag {frame.phase}, expected application (3)")
+        requestInjectionLoop wire reportsRef (accumulator ++ frame.payload) (fuel - 1)
+      else if frame.kind == 'R' then
+        match decodeReport frame.payload with
+        | .error message => throw (IO.userError message)
+        | .ok pair => do
+            let reports ← reportsRef.get
+            reportsRef.set (reports ++ [pair])
+            requestInjectionLoop wire reportsRef accumulator (fuel - 1)
+      else if frame.kind == 'W' then
+        pure (accumulator, ← reportsRef.get)
+      else
+        throw (IO.userError s!"the peer sent an unexpected frame kind '{frame.kind}' during injection")
+
+private def requestInjection (wire : Wire) (kind : String) :
+    IO (ByteArray × List (String × String)) := do
+  wireSend wire 'I' 0 kind.toUTF8
+  let reportsRef ← IO.mkRef ([] : List (String × String))
+  requestInjectionLoop wire reportsRef ByteArray.empty 4096
+
+private def splitAtCut (bytes : ByteArray) (cut : Nat) : List ByteArray :=
+  let position := min cut bytes.size
+  let first := bytes.extract 0 position
+  let second := bytes.extract position bytes.size
+  (if first.isEmpty then [] else [first]) ++ (if second.isEmpty then [] else [second])
+
+private def bytewisePieces (bytes : ByteArray) : List ByteArray :=
+  (List.range bytes.size).map (fun index => bytes.extract index (index + 1))
+
+private partial def feedPiecesOnly (session : Tls.Handshake.Session)
+    (phase : Tls.Handshake.Phase) (pieces : List ByteArray) :
+    IO (Option Tls.Handshake.Error) := do
+  match pieces with
+  | [] => pure none
+  | piece :: rest =>
+      match ← Tls.Handshake.feed session phase piece with
+      | .error error => pure (some error)
+      | .ok () => feedPiecesOnly session phase rest
+
+private def feedPiecesLoop (session : Tls.Handshake.Session)
+    (phase : Tls.Handshake.Phase) (pieces : List ByteArray)
+    (events : Array Tls.Handshake.Event) :
+    IO (Option Tls.Handshake.Error × Array Tls.Handshake.Event) := do
+  match ← feedPiecesOnly session phase pieces with
+  | some error => pure (some error, events)
+  | none =>
+      match ← Tls.Handshake.drive session with
+      | .error error => pure (some error, events)
+      | .ok () =>
+          let drained ← Tls.Handshake.drain session
+          pure (none, events ++ drained)
+
+private def captureIOError {α : Type} (action : IO α) : IO (Option String) := do
+  try
+    let _ ← action
+    pure none
+  catch error =>
+    pure (some (toString error))
+
+private def containsSubstring (text needle : String) : Bool :=
+  (text.splitOn needle).length > 1
+
+private def expectIOError (what : String) (needle : String) (action : IO Unit) :
+    IO (Except String Unit) := do
+  match ← captureIOError action with
+  | none => pure (.error s!"{what} did not fail")
+  | some message =>
+      if containsSubstring message needle then
+        pure (.ok ())
+      else
+        pure (.error s!"{what} failed with '{message}', which does not contain '{needle}'")
+
+private def checkSingleComplete (events : Array Tls.Handshake.Event) :
+    Except String Tls.Handshake.Complete := do
+  match completeEvents events with
+  | [complete] => pure complete
+  | [] => throw "no Event.complete was drained"
+  | completes => throw s!"expected one Event.complete, got {completes.length}"
+
+private def finishResult (result : Except String Unit) : IO CaseResult := do
+  match result with
+  | .ok () => pure .pass
+  | .error message => pure (.fail message)
+
+private def requireFixtureExt (options : Options) : Except String ByteArray := do
+  let some hex := options.fixtureExt
+    | throw "this case needs --fixture-ext <hex>"
+  decodeHexValue hex
+
+private def requireAlertOption (value : Option String) (what : String) : Except String Nat := do
+  let raw ← requireValue value what
+  match raw.toNat? with
+  | some code =>
+      if code >= 1 && code <= 255 then pure code
+      else throw s!"{what} is not an alert code: {raw}"
+  | none => throw s!"{what} is not a number: {raw}"
+
+private def eventsListEq : List Tls.Handshake.Event → List Tls.Handshake.Event → Bool
+  | [], [] => true
+  | first :: firstRest, second :: secondRest =>
+      (first == second) && eventsListEq firstRest secondRest
+  | _, _ => false
+
+private def checkValidOutputNoAlert (what : String) (events : Array Tls.Handshake.Event) :
+    Except String Unit := do
+  let outputs := outputChunks events
+  if outputs.isEmpty then
+    throw s!"{what}: no valid output chunk was queued before the refusal"
+  let messages ← parseOutputsByPhase outputs
+  if messages.isEmpty then
+    throw s!"{what}: drained output contained no complete TLSHandshake message"
+  for (phase, _, _) in messages do
+    if phase == .application then
+      throw s!"{what}: drained output carried an application-phase message"
+  let plaintext := concatByPhase outputs .plaintext
+  if plaintext.isEmpty then
+    throw s!"{what}: drained output carried no plaintext ClientHello"
+  let _ ← parseClientHelloKind plaintext
+  pure ()
+
+private def checkRefusalAudit (what : String) (audit : HandshakeAudit)
+    (expectedCause : Tls.Error) (expectedAlert : Option Nat) (alertWhat : String) :
+    Except String Unit := do
+  let some error := audit.error?
+    | throw s!"{what}: expected a typed refusal, got none (completed={audit.completed}, peerFailed={audit.peerFailed})"
+  match error with
+  | .keyUpdate =>
+      throw s!"{what}: refusal was keyUpdate, expected refused({describeSessionError expectedCause})"
+  | .serverCertificate | .serverKey | .serverKeyCheck | .peerCertificateRequired _ =>
+      throw s!"{what}: refusal was {describeHandshakeError error}, expected refused({describeSessionError expectedCause})"
+  | .refused cause alert =>
+      if cause != expectedCause then
+        throw s!"{what}: refusal cause was {describeSessionError cause}, expected {describeSessionError expectedCause}"
+      match expectedAlert with
+      | some expected =>
+          match alert with
+          | some code =>
+              if code.toNat != expected then
+                throw s!"{what}: refusal alert was {code.toNat}, {alertWhat} was {expected}"
+          | none =>
+              throw s!"{what}: refusal carried no alert code, {alertWhat} was {expected}"
+      | none => pure ()
+  if !(completeEvents audit.events).isEmpty then
+    throw s!"{what}: a Complete event appeared on a refused handshake"
+  checkValidOutputNoAlert what audit.events
+
+private def runCompleted (cfg : Tls.Handshake.Config) (portText : Option String) (what : String)
+    (expectedAlpn : Option String := none) : IO (Except String Unit) := do
+  withWireResult portText what fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error s!"{what}: {message}"
+      | .ok audit => do
+          match audit.error? with
+          | some error => return .error s!"{what}: unexpected refusal {describeHandshakeError error}"
+          | none => pure ()
+          if audit.stuck then
+            return .error s!"{what}: {audit.stuckReason}"
+          if audit.peerClosed then
+            return .error s!"{what}: the peer closed the connection"
+          if !audit.completed then
+            return .error s!"{what}: the client never reported completion"
+          if !audit.peerComplete then
+            return .error s!"{what}: the peer never reported completion"
+          match checkSingleComplete audit.events with
+          | .error message => return .error s!"{what}: {message}"
+          | .ok complete => do
+              match expectedAlpn with
+              | some alpn =>
+                  if complete.alpn != alpn then
+                    return .error s!"{what}: complete.alpn was {complete.alpn}, expected {alpn}"
+              | none => pure ()
+              return .ok ()
+
+private def requireServerPaths (options : Options) : Except String (String × String) := do
+  let cert ← requireValue options.serverCert "--server-cert <path>"
+  let key ← requireValue options.serverKey "--server-key <path>"
+  pure (cert, key)
+
+private def serverHandshakeConfig
+    (host : String) (ca : Option String)
+    (serverCertFile : Option String) (serverKeyFile : Option String)
+    (alpn : Array String := #["h2"])
+    (suites : Array Tls.Handshake.CipherSuite := #[.aes128GcmSha256, .chacha20Poly1305Sha256])
+    (extensionPayload : ByteArray := ByteArray.empty)
+    (clientCert : Option String := none) (clientKey : Option String := none) :
+    Tls.Handshake.Config :=
+  { tls := {
+      host := host
+      caFile := ca
+      clientCertFile := clientCert
+      clientKeyFile := clientKey
+      alpn := alpn
+    }
+    role := .server
+    cipherSuites := suites
+    extensionPayload := extensionPayload
+    serverCertFile := serverCertFile
+    serverKeyFile := serverKeyFile }
+
+private def reportHexList (reports : List (String × String)) (key : String) :
+    Except String (List ByteArray) := do
+  let mut result : List ByteArray := []
+  for text in reportAll reports key do
+    let bytes ← decodeHexValue text
+    result := result ++ [bytes]
+  pure result
+
+private def runServerAudit (cfg : Tls.Handshake.Config) (portText : Option String)
+    (what : String) (splitSize : Nat := 0)
+    (preTurn : Option (Tls.Handshake.Session → IO (Except String Unit)) := none) :
+    IO (Except String HandshakeAudit) := do
+  withWireResult portText what fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire splitSize 32 preTurn with
+      | .error message => return .error s!"{what}: {message}"
+      | .ok audit => return .ok audit
+
+private def checkServerAuditCompleted (what : String) (audit : HandshakeAudit) :
+    Except String Tls.Handshake.Complete := do
+  match audit.error? with
+  | some error => throw s!"{what}: unexpected refusal {describeHandshakeError error}"
+  | none => pure ()
+  if audit.stuck then
+    throw s!"{what}: {audit.stuckReason}"
+  if audit.peerClosed then
+    throw s!"{what}: the fixture client closed the connection before completion"
+  if !audit.completed then
+    throw s!"{what}: the server never reported completion"
+  if !audit.peerComplete then
+    throw s!"{what}: the fixture client never reported completion"
+  checkSingleComplete audit.events
+
+private def checkServerCertVerified (what : String) (reports : List (String × String)) :
+    Except String Unit := do
+  if reportFirst reports "server_cert_present" != some "1" then
+    throw s!"{what}: the fixture client observed no server certificate"
+  if reportFirst reports "server_cert_verified" != some "1" then
+    throw s!"{what}: the fixture client did not verify the server certificate"
+
+private def checkSecretsAgainstKeylog (what : String) (events : Array Tls.Handshake.Event)
+    (logPath : String) (expectedSuite : Option Tls.Handshake.CipherSuite := none) :
+    IO (Except String Unit) := do
+  let secrets := secretEvents events
+  if secrets.isEmpty then
+    return .error s!"{what}: no Event.secret was drained"
+  let keylogText ← try
+      IO.FS.readFile logPath
+    catch error =>
+      return .error s!"{what}: could not read the peer keylog {logPath}: {error}"
+  let keylogEntries ← match parseKeylog keylogText with
+    | .error message => return .error s!"{what}: {message}"
+    | .ok entries => pure entries
+  for secret in secrets do
+    match expectedSuite with
+    | some expected =>
+        if secret.suite != expected then
+          return .error s!"{what}: a secret carried suite {repr secret.suite}, expected {repr expected}"
+    | none => pure ()
+    if secret.bytes.size != suiteHashLength secret.suite then
+      return .error s!"{what}: a secret for {repr secret.suite} had {secret.bytes.size} byte(s), expected {suiteHashLength secret.suite}"
+    let label ← match secretKeylogLabel secret with
+      | .ok label => pure label
+      | .error message => return .error s!"{what}: {message}"
+    let peerSecret ← match keylogLookup keylogEntries label with
+      | .ok bytes => pure bytes
+      | .error message => return .error s!"{what}: {message}"
+    if !byteArrayEq secret.bytes peerSecret then
+      return .error s!"{what}: {label} {encodeHex secret.bytes} did not equal the independent peer keylog {encodeHex peerSecret}"
+  pure (.ok ())
+
+private def checkServerOutboundMatchesPeer (what : String) (events : Array Tls.Handshake.Event)
+    (reports : List (String × String)) : Except String Unit := do
+  let chunks := outputChunks events
+  for phase in [Tls.Handshake.Phase.plaintext, .early, .handshake, .application] do
+    let key := s!"rx_bytes_{phaseNum phase}"
+    let peerBytes ← reportHexBytes reports key
+    let mine := concatByPhase chunks phase
+    if !byteArrayEq mine peerBytes then
+      throw s!"{what}: outbound bytes for phase {phaseNum phase} ({encodeHex mine}) did not equal the client peer's received bytes ({encodeHex peerBytes})"
+
+private def checkValidServerOutputNoAlert (what : String) (events : Array Tls.Handshake.Event) :
+    Except String Unit := do
+  let outputs := outputChunks events
+  if outputs.isEmpty then
+    throw s!"{what}: no valid output chunk was queued before the refusal"
+  let messages ← parseOutputsByPhase outputs
+  if messages.isEmpty then
+    throw s!"{what}: drained output contained no complete TLSHandshake message"
+  for (phase, msgType, _) in messages do
+    if phase == .application then
+      throw s!"{what}: drained output carried an application-phase message"
+    if msgType == 22 then
+      throw s!"{what}: drained output carried an alert or record-header byte sequence"
+  let plaintext := concatByPhase outputs .plaintext
+  if plaintext.isEmpty then
+    throw s!"{what}: drained output carried no plaintext ServerHello"
+  if plaintext.get! 0 != 2 then
+    throw s!"{what}: plaintext output began with {(plaintext.get! 0).toNat}, expected ServerHello (2) and no record header"
+  for (_, bytes) in outputs do
+    if !bytes.isEmpty then
+      let first := bytes.get! 0
+      if first == 0x15 || first == 0x16 then
+        throw s!"{what}: an output chunk began with record content type {(first.toNat)}, not a TLSHandshake message"
+  pure ()
+
+private def checkNoPeerPayloadBeforeComplete (what : String) (events : Array Tls.Handshake.Event) :
+    Except String Unit := do
+  let rec go (remaining : List Tls.Handshake.Event) : Except String Unit := do
+    match remaining with
+    | [] => throw s!"{what}: no Event.complete was drained"
+    | event :: rest =>
+        match event with
+        | .complete _ => pure ()
+        | .output _ _ | .secret _ => go rest
+  go events.toList
+
+private def expectNewExact (cfg : Tls.Handshake.Config) (what : String)
+    (expected : Tls.Handshake.Error) : IO (Except String Unit) := do
+  match ← Tls.Handshake.new cfg with
+  | .ok session =>
+      Tls.Handshake.free session
+      pure (.error s!"{what}: session creation succeeded, expected {describeHandshakeError expected}")
+  | .error error =>
+      if error != expected then
+        pure (.error s!"{what}: session creation refused {describeHandshakeError error}, expected {describeHandshakeError expected}")
+      else
+        pure (.ok ())
+
+private partial def collectReportsUntilW (wire : Wire) (reports : List (String × String))
+    (sawMessage : Bool) (fuel : Nat) :
+    IO (List (String × String) × Bool) := do
+  if fuel == 0 then
+    throw (IO.userError "the fixture did not finish its turn")
+  match ← readFrame wire 100000 with
+  | none => throw (IO.userError "the fixture closed the connection during its turn")
+  | some frame =>
+      if frame.kind == 'R' then
+        match decodeReport frame.payload with
+        | .error message => throw (IO.userError message)
+        | .ok pair =>
+            collectReportsUntilW wire (reports ++ [pair]) sawMessage (fuel - 1)
+      else if frame.kind == 'M' then
+        collectReportsUntilW wire reports true (fuel - 1)
+      else if frame.kind == 'W' then
+        pure (reports, sawMessage)
+      else
+        throw (IO.userError s!"the fixture sent an unexpected frame kind '{frame.kind}'")
+
+private def expectRefusedNoPeerBytes (cfg : Tls.Handshake.Config) (portText : Option String)
+    (what : String) (expected : Tls.Handshake.Error) : IO (Except String Unit) := do
+  withWireResult portText what fun wire => do
+    match ← Tls.Handshake.new cfg with
+    | .ok session =>
+        Tls.Handshake.free session
+        return .error s!"{what}: session creation succeeded, expected {describeHandshakeError expected}"
+    | .error error =>
+        if error != expected then
+          return .error s!"{what}: session creation refused {describeHandshakeError error}, expected {describeHandshakeError expected}"
+        wireSend wire 'F' 0 ByteArray.empty
+        let (reports, _) ← collectReportsUntilW wire [] false 4096
+        let tx := reportAll reports "tx_msg"
+        if tx.isEmpty then
+          return .error s!"{what}: the fixture client sent no ClientHello turn, so the no-peer-byte observation would be vacuous"
+        let rx := reportAll reports "rx_msg"
+        if !rx.isEmpty then
+          return .error s!"{what}: the refused server session produced peer handshake messages: {rx}"
+        for phase in [0, 1, 2, 3] do
+          match reportHexBytes reports s!"rx_bytes_{phase}" with
+          | .error message => return .error s!"{what}: {message}"
+          | .ok bytes =>
+              if !bytes.isEmpty then
+                return .error s!"{what}: the refused server session produced phase-{phase} peer bytes {encodeHex bytes}"
+        pure (.ok ())
+
+private partial def feedPeerTurnIntoSession (session : Tls.Handshake.Session) (wire : Wire)
+    (sawMessage : Bool) (fuel : Nat) : IO (Except String Bool) := do
+  if fuel == 0 then
+    return .error "the fixture did not finish its turn"
+  match ← readFrame wire 100000 with
+  | none => return .error "the fixture closed the connection during its turn"
+  | some frame =>
+      if frame.kind == 'M' then
+        match phaseFromTag? frame.phase with
+        | none => return .error s!"the fixture sent an unknown phase tag {frame.phase}"
+        | some phase =>
+            match ← Tls.Handshake.feed session phase frame.payload with
+            | .error error => return .error s!"feeding the fixture's handshake message refused: {describeHandshakeError error}"
+            | .ok () => feedPeerTurnIntoSession session wire true (fuel - 1)
+      else if frame.kind == 'R' then
+        match decodeReport frame.payload with
+        | .error message => return .error message
+        | .ok _ => feedPeerTurnIntoSession session wire sawMessage (fuel - 1)
+      else if frame.kind == 'W' then
+        pure (.ok sawMessage)
+      else
+        return .error s!"the fixture sent an unexpected frame kind '{frame.kind}'"
+
+private def nonKeyUpdateControlAttemptServer (cfg : Tls.Handshake.Config)
+    (portText : Option String) (what : String) (splitName : String)
+    (pieces : ByteArray → List ByteArray) : IO (Except String Unit) := do
+  withWireResult portText what fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error s!"{what}: {message}"
+      | .ok audit => do
+          match audit.error? with
+          | some error => return .error s!"{what}: handshake refused {describeHandshakeError error}"
+          | none => pure ()
+          if !audit.completed || !audit.peerComplete then
+            return .error s!"{what}: the handshake did not complete on both sides"
+          let (injected, _) ← requestInjection wire "ticket"
+          if injected.isEmpty then
+            return .error s!"{what}: the fixture injected no control bytes"
+          match parseHandshakeStream .application injected with
+          | .error message => return .error s!"{what}: control bytes did not parse: {message}"
+          | .ok [(_, 4, 15)] => pure ()
+          | .ok messages => return .error s!"{what}: control bytes parsed as {repr messages}, expected one NewSessionTicket"
+          let body := injected.extract 4 injected.size
+          if !body.toList.any (fun byte => byte.toNat == 24) then
+            return .error s!"{what}: the control message body does not contain byte 24"
+          let (error?, newEvents) ← feedPiecesLoop session .application (pieces injected) #[]
+          match error? with
+          | none => pure ()
+          | some .keyUpdate =>
+              return .error s!"{what} ({splitName}): non-KeyUpdate control returned keyUpdate"
+          | some (.refused .handshake _) => pure ()
+          | some error =>
+              return .error s!"{what} ({splitName}): control refused with {describeHandshakeError error}, expected handshake refusal or acceptance"
+          if !(completeEvents newEvents).isEmpty then
+            return .error s!"{what} ({splitName}): the non-KeyUpdate control produced a Complete event"
+          pure (.ok ())
+
+private def caseH1 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let fixtureBytes ← match requireFixtureExt options with
+    | .ok bytes => pure bytes
+    | .error message => return .fail message
+  let clientExt : ByteArray := "client-ext-payload".toUTF8
+  let cfg := handshakeConfig "localhost" (some ca) #["h2", "http/1.1"] none none
+    #[.aes128GcmSha256, .chacha20Poly1305Sha256] clientExt
+  let result ← withWireResult options.peerPort "H1 peer" fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit => do
+          match audit.error? with
+          | some error => return .error s!"unexpected refusal {describeHandshakeError error}"
+          | none => pure ()
+          if audit.stuck then
+            return .error audit.stuckReason
+          if audit.peerClosed then
+            return .error "the peer closed the connection before the handshake completed"
+          if !audit.completed then
+            return .error "the client never reported completion"
+          if !audit.peerComplete then
+            return .error "the peer never reported completing the handshake"
+          match checkSingleComplete audit.events with
+          | .error message => return .error message
+          | .ok complete => do
+              if complete.alpn != "h2" then
+                return .error s!"complete.alpn was {complete.alpn}, expected h2"
+              match suiteFromReport audit.reports with
+              | .error message => return .error message
+              | .ok fixtureSuite => do
+                  if complete.suite != fixtureSuite then
+                    return .error s!"complete.suite was {repr complete.suite}, the peer negotiated {repr fixtureSuite}"
+                  match reportHexBytes audit.reports "alpn_hex" with
+                  | .error message => return .error message
+                  | .ok alpnBytes => do
+                      if !byteArrayEq alpnBytes complete.alpn.toUTF8 then
+                        return .error s!"complete.alpn {complete.alpn} does not equal the peer's selected ALPN bytes {encodeHex alpnBytes}"
+                      if reportFirst audit.reports "alpn_in_offer" != some "1" then
+                        return .error "the peer's selected ALPN was not among the protocols it parsed from the ClientHello"
+                      match complete.extensionPayload with
+                      | none => return .error "complete.extensionPayload was none, expected the peer's payload"
+                      | some payload =>
+                          if !byteArrayEq payload fixtureBytes then
+                            return .error s!"complete.extensionPayload {encodeHex payload} did not equal the peer payload {encodeHex fixtureBytes}"
+              return .ok ()
+  finishResult result
+
+private def caseH2 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let fixtureBytes ← match requireFixtureExt options with
+    | .ok bytes => pure bytes
+    | .error message => return .fail message
+  let cfg := handshakeConfig "localhost" (some ca) #["h2", "http/1.1"] none none
+    #[.aes128GcmSha256, .chacha20Poly1305Sha256] "client-ext-payload".toUTF8
+  let result ← withWireResult options.peerPort "H2 peer" fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit => do
+          match audit.error? with
+          | some error => return .error s!"unexpected refusal {describeHandshakeError error}"
+          | none => pure ()
+          if audit.stuck then
+            return .error audit.stuckReason
+          if !audit.completed || !audit.peerComplete then
+            return .error "the handshake did not complete on both sides"
+          match checkSingleComplete audit.events with
+          | .error message => return .error message
+          | .ok complete => do
+              if complete.alpn != "h2" then
+                return .error s!"complete.alpn was {complete.alpn}, expected h2"
+              if reportFirst audit.reports "alpn_in_offer" != some "1" then
+                return .error "the peer did not parse the selected ALPN among the ClientHello offers"
+              match complete.extensionPayload with
+              | some payload =>
+                  if !byteArrayEq payload fixtureBytes then
+                    return .error "complete.extensionPayload did not match the peer payload"
+              | none => return .error "complete.extensionPayload was none"
+          match checkOutputOrder audit.events with
+          | .error message => return .error message
+          | .ok () => pure ()
+          let chunks := outputChunks audit.events
+          match chunks with
+          | [] => return .error "no outbound chunk was drained"
+          | (firstPhase, firstBytes) :: _ =>
+              if firstPhase != .plaintext then
+                return .error s!"the first outbound chunk was tagged {repr firstPhase}, expected plaintext"
+              if firstBytes.get! 0 != 1 then
+                return .error s!"the first outbound chunk began with {(firstBytes.get! 0).toNat}, expected ClientHello (1) and no record header"
+          let plaintext := concatByPhase chunks .plaintext
+          match parseClientHelloKind plaintext with
+          | .error message => return .error message
+          | .ok _ => pure ()
+          match parseOutputsByPhase chunks with
+          | .error message => return .error s!"outbound output did not parse as TLSHandshake messages: {message}"
+          | .ok messages => do
+              let expected := messages.map (fun (phase, msgType, length) => (phaseNum phase, msgType, length))
+              match reportMessageLog audit.reports "rx_msg" with
+              | .error message => return .error message
+              | .ok peerMessages => do
+                  if expected != peerMessages then
+                    return .error s!"peer parsed client messages {peerMessages}, client drained {expected}"
+                  if reportFirst audit.reports "rx_frame_ok" != some "1" then
+                    return .error "the peer's handshake-message parser did not consume the stream cleanly"
+                  if reportFirst audit.reports "ch_parsed" != some "1" then
+                    return .error "the peer did not parse the ClientHello"
+              return .ok ()
+  finishResult result
+
+private def caseH3 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let _ ← match requireFixtureExt options with
+    | .ok bytes => pure bytes
+    | .error message => return .fail message
+  let keylogPath ← match requireValue options.keylog "--keylog <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let keylogAltPath ← match requireValue options.keylogAlt "--keylog-alt <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let cfg := handshakeConfig "localhost" (some ca) #["h2", "http/1.1"] none none
+    #[.aes128GcmSha256, .chacha20Poly1305Sha256] "client-ext-payload".toUTF8
+  let checkHandshake (what : String) (audit : HandshakeAudit) : Except String Unit := do
+    match audit.error? with
+    | some error => throw s!"{what}: unexpected refusal {describeHandshakeError error}"
+    | none => pure ()
+    if audit.stuck then throw s!"{what}: {audit.stuckReason}"
+    if audit.peerClosed then throw s!"{what}: peer closed before completion"
+    if !audit.completed then throw s!"{what}: client never reported completion"
+    if !audit.peerComplete then throw s!"{what}: peer never reported completion"
+    let _ ← checkSingleComplete audit.events
+    pure ()
+  let checkOutbound (what : String) (audit : HandshakeAudit) : Except String Unit := do
+    let chunks := outputChunks audit.events
+    for phase in [Tls.Handshake.Phase.plaintext, .early, .handshake, .application] do
+      let key := s!"rx_bytes_{phaseNum phase}"
+      let peerBytes ← reportHexBytes audit.reports key
+      let mine := concatByPhase chunks phase
+      if !byteArrayEq mine peerBytes then
+        throw s!"{what}: outbound bytes for phase {phaseNum phase} ({encodeHex mine}) did not equal the peer's received bytes ({encodeHex peerBytes})"
+  let checkSecrets (what : String) (events : Array Tls.Handshake.Event)
+      (logPath : String) : IO (Except String Unit) := do
+    let secrets := secretEvents events
+    if secrets.isEmpty then
+      return .error s!"{what}: no Event.secret was drained"
+    let keylogText ← try
+        IO.FS.readFile logPath
+      catch error =>
+        return .error s!"{what}: could not read the peer keylog {logPath}: {error}"
+    let keylogEntries ← match parseKeylog keylogText with
+      | .ok entries => pure entries
+      | .error message => return .error s!"{what}: {message}"
+    for secret in secrets do
+      if secret.bytes.size != suiteHashLength secret.suite then
+        return .error s!"{what}: a secret for {repr secret.suite} had {secret.bytes.size} byte(s), expected {suiteHashLength secret.suite}"
+      let label ← match secretKeylogLabel secret with
+        | .ok label => pure label
+        | .error message => return .error s!"{what}: {message}"
+      let peerSecret ← match keylogLookup keylogEntries label with
+        | .ok bytes => pure bytes
+        | .error message => return .error s!"{what}: {message}"
+      if !byteArrayEq secret.bytes peerSecret then
+        return .error s!"{what}: {label} {encodeHex secret.bytes} did not equal its peer keylog {encodeHex peerSecret}"
+    pure (.ok ())
+  let runA ← withWireResult options.peerPort "H3 peer (whole)" fun wire =>
+    withHandshakeSession cfg fun session => do
+      let preTurn : Tls.Handshake.Session → IO (Except String Unit) := fun session => do
+        let sample := ByteArray.mk #[0x01, 0x00, 0x00, 0x00]
+        match ← Tls.Handshake.feed session .early sample with
+        | .error error =>
+            if error != .refused .handshake none then
+              return .error s!"feeding the early phase refused as {describeHandshakeError error}, expected refused(handshake, alert=none)"
+        | .ok () => return .error "feeding the early phase was accepted"
+        match ← Tls.Handshake.feed session .application sample with
+        | .error error =>
+            if error != .refused .handshake none then
+              return .error s!"feeding the application phase before input refused as {describeHandshakeError error}, expected refused(handshake, alert=none)"
+        | .ok () => return .error "feeding the application phase before input was accepted"
+        pure (.ok ())
+      match ← pumpHandshakeWire session wire 0 32 (some preTurn) with
+      | .error message => return .error message
+      | .ok audit =>
+          match checkHandshake "whole run" audit with
+          | .error message => return .error message
+          | .ok () =>
+              match checkOutbound "whole run" audit with
+              | .error message => return .error message
+              | .ok () =>
+                  match ← checkSecrets "whole run" audit.events keylogPath with
+                  | .error message => return .error message
+                  | .ok () => pure (.ok (audit.events, audit.reports))
+  match runA with
+  | .error message => return .fail message
+  | .ok (eventsA, reportsA) => do
+      let runB ← withWireResult options.peerPort2 "H3 peer (byte-split)" fun wire =>
+        withHandshakeSession cfg fun session => do
+          match ← pumpHandshakeWire session wire 1 32 with
+          | .error message => return .error message
+          | .ok audit =>
+              match checkHandshake "byte-split run" audit with
+              | .error message => return .error message
+              | .ok () =>
+                  match checkOutbound "byte-split run" audit with
+                  | .error message => return .error message
+                  | .ok () =>
+                      match ← checkSecrets "byte-split run" audit.events keylogAltPath with
+                      | .error message => return .error message
+                      | .ok () => pure (.ok (audit.events, audit.reports))
+      match runB with
+      | .error message => return .fail message
+      | .ok (eventsB, _reportsB) => do
+          let check := do
+            match checkSingleComplete eventsA, checkSingleComplete eventsB with
+            | .ok completeA, .ok completeB =>
+                if completeA.alpn != completeB.alpn || completeA.suite != completeB.suite then
+                  throw s!"the two runs reported different completions: alpn {completeA.alpn}/{completeB.alpn}, suite {repr completeA.suite}/{repr completeB.suite}"
+                match completeA.extensionPayload, completeB.extensionPayload with
+                | some left, some right =>
+                    if !byteArrayEq left right then
+                      throw "the two runs reported different extension payloads"
+                | none, none => pure ()
+                | _, _ => throw "the two runs disagreed on extension payload presence"
+            | .error message, _ => throw message
+            | _, .error message => throw message
+            let secretsA := secretEvents eventsA
+            let secretsB := secretEvents eventsB
+            if secretsA.length != secretsB.length then
+              throw s!"the whole and byte-split runs produced {secretsA.length} and {secretsB.length} secret events"
+            let rec compareSecrets (left right : List Tls.Handshake.Secret) : Except String Unit := do
+              match left, right with
+              | [], [] => pure ()
+              | a :: as, b :: bs =>
+                  if a.phase != b.phase || a.direction != b.direction || a.suite != b.suite then
+                    throw "the two runs produced a secret at a different phase, direction, or suite"
+                  if a.bytes.size != b.bytes.size then
+                    throw s!"the two runs produced secret lengths of {a.bytes.size} and {b.bytes.size} for {repr a.phase}/{repr a.direction}"
+                  compareSecrets as bs
+              | _, _ => throw "the two runs produced different secret sequences"
+            compareSecrets secretsA secretsB
+            pure ()
+          match check with
+          | .error message => return .fail message
+          | .ok () =>
+              let _ := reportsA
+              return .pass
+
+private def caseH4 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let keylogPath ← match requireValue options.keylog "--keylog <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let keylogAltPath ← match requireValue options.keylogAlt "--keylog-alt <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let runSuite (portText : Option String) (logPath : String) (what : String)
+      (suites : Array Tls.Handshake.CipherSuite) (expected : Tls.Handshake.CipherSuite) :
+      IO (Except String Unit) := do
+    withWireResult portText what fun wire =>
+      withHandshakeSession (handshakeConfig "localhost" (some ca) #["h2"] none none suites) fun session => do
+        match ← pumpHandshakeWire session wire 0 32 with
+        | .error message => return .error s!"{what}: {message}"
+        | .ok audit => do
+            match audit.error? with
+            | some error => return .error s!"{what}: unexpected refusal {describeHandshakeError error}"
+            | none => pure ()
+            if !audit.completed || !audit.peerComplete then
+              return .error s!"{what}: the handshake did not complete on both sides"
+            match checkSingleComplete audit.events with
+            | .error message => return .error s!"{what}: {message}"
+            | .ok complete =>
+                if complete.suite != expected then
+                  return .error s!"{what}: complete.suite was {repr complete.suite}, expected {repr expected}"
+            match suiteFromReport audit.reports with
+            | .error message => return .error s!"{what}: {message}"
+            | .ok fixtureSuite =>
+                if fixtureSuite != expected then
+                  return .error s!"{what}: the peer negotiated {repr fixtureSuite}, expected {repr expected}"
+            let secrets := secretEvents audit.events
+            if secrets.isEmpty then
+              return .error s!"{what}: no Event.secret was drained"
+            let expectedPairs : List (Tls.Handshake.Phase × Tls.Handshake.Direction) := [
+              (.handshake, .clientToServer), (.handshake, .serverToClient),
+              (.application, .clientToServer), (.application, .serverToClient)]
+            for (phase, direction) in expectedPairs do
+              if !secrets.any (fun secret => secret.phase == phase && secret.direction == direction) then
+                return .error s!"{what}: no secret was drained for {repr phase}/{repr direction}"
+            let keylogText ← try
+                IO.FS.readFile logPath
+              catch error =>
+                return .error s!"{what}: could not read the peer keylog {logPath}: {error}"
+            let keylogEntries ← match parseKeylog keylogText with
+              | .ok entries => pure entries
+              | .error message => return .error s!"{what}: {message}"
+            for secret in secrets do
+              if secret.suite != expected then
+                return .error s!"{what}: a secret carried suite {repr secret.suite}, expected {repr expected}"
+              if secret.bytes.size != suiteHashLength expected then
+                return .error s!"{what}: a secret had {secret.bytes.size} byte(s), expected {suiteHashLength expected}"
+              let label ← match secretKeylogLabel secret with
+                | .ok label => pure label
+                | .error message => return .error s!"{what}: {message}"
+              let peerSecret ← match keylogLookup keylogEntries label with
+                | .ok bytes => pure bytes
+                | .error message => return .error s!"{what}: {message}"
+              if !byteArrayEq secret.bytes peerSecret then
+                return .error s!"{what}: {label} {encodeHex secret.bytes} did not equal the independent peer keylog {encodeHex peerSecret}"
+            pure (.ok ())
+  let first ← runSuite options.peerPort keylogPath "default suite run" #[.aes128GcmSha256, .chacha20Poly1305Sha256] .aes128GcmSha256
+  match first with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let second ← runSuite options.peerPort2 keylogAltPath "sha384 suite run" #[.aes256GcmSha384] .aes256GcmSha384
+  match second with
+  | .error message => return .fail message
+  | .ok () => return .pass
+
+private def caseH5 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let cfg := handshakeConfig "localhost" (some ca) #["h2"] none none
+    #[.aes128GcmSha256, .chacha20Poly1305Sha256]
+  let result ← withWireResult options.peerPort "H5 peer" fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit => do
+          match audit.error? with
+          | some error => return .error s!"unexpected refusal {describeHandshakeError error}"
+          | none => pure ()
+          if !audit.completed || !audit.peerComplete then
+            return .error "the handshake did not complete on both sides"
+          match reportFirst audit.reports "ch_ciphers" with
+          | none => return .error "the peer report has no ClientHello cipher list"
+          | some ciphers =>
+              if ciphers != "1301,1303" then
+                return .error s!"the ClientHello offered cipher suites {ciphers}, expected 1301,1303"
+          match suiteFromReport audit.reports with
+          | .error message => return .error message
+          | .ok fixtureSuite => do
+              match checkSingleComplete audit.events with
+              | .error message => return .error message
+              | .ok complete =>
+                  if complete.suite != fixtureSuite then
+                    return .error s!"complete.suite {repr complete.suite} did not equal the peer's negotiated suite {repr fixtureSuite}"
+              let secrets := secretEvents audit.events
+              if secrets.isEmpty then
+                return .error "no Event.secret was drained"
+              for secret in secrets do
+                if secret.suite != fixtureSuite then
+                  return .error s!"a secret carried suite {repr secret.suite}, expected the peer's negotiated {repr fixtureSuite}"
+              return .ok ()
+  finishResult result
+
+private def checkInitialClientHelloOnly (what : String) (events : Array Tls.Handshake.Event) :
+    Except String Unit := do
+  let outputs := outputChunks events
+  if outputs.isEmpty then
+    throw s!"{what}: no initial ClientHello output was drained"
+  if outputs.any (fun (phase, _) => phase != .plaintext) then
+    throw s!"{what}: the subject emitted handshake output after the plaintext phase"
+  let _ ← parseClientHelloKind (concatByPhase outputs .plaintext)
+  match parseOutputsByPhase outputs with
+  | .error message => throw s!"{what}: outbound output did not parse as TLSHandshake messages: {message}"
+  | .ok messages =>
+      match messages with
+      | [(_, msgType, _)] =>
+          if msgType != 1 then
+            throw s!"{what}: the initial plaintext message was type {msgType}, expected ClientHello (1)"
+      | _ =>
+          throw s!"{what}: outbound output carried {messages.length} handshake message(s), expected only the initial ClientHello"
+  pure ()
+
+private def caseH6 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let chachaCfg := handshakeConfig "localhost" (some ca) #["h2"] none none #[.chacha20Poly1305Sha256]
+  let checkChacha (what : String) (portText : Option String) : IO (Except String Unit) := do
+    withWireResult portText what fun wire =>
+      withHandshakeSession chachaCfg fun session => do
+        match ← pumpHandshakeWire session wire 0 32 with
+        | .error message => return .error s!"{what}: {message}"
+        | .ok audit => do
+            match audit.error? with
+            | some error => return .error s!"{what}: unexpected refusal {describeHandshakeError error}"
+            | none => pure ()
+            if !audit.completed || !audit.peerComplete then
+              return .error s!"{what}: the handshake did not complete on both sides"
+            match reportFirst audit.reports "ch_ciphers" with
+            | none => return .error s!"{what}: the peer report has no ClientHello cipher list"
+            | some ciphers =>
+                if ciphers != "1303" then
+                  return .error s!"{what}: the ClientHello offered {ciphers}, expected 1303"
+            match suiteFromReport audit.reports with
+            | .error message => return .error s!"{what}: {message}"
+            | .ok fixtureSuite =>
+                if fixtureSuite != .chacha20Poly1305Sha256 then
+                  return .error s!"{what}: peer negotiated {repr fixtureSuite}, expected chacha20Poly1305Sha256"
+            match checkSingleComplete audit.events with
+            | .error message => return .error s!"{what}: {message}"
+            | .ok complete =>
+                if complete.suite != .chacha20Poly1305Sha256 then
+                  return .error s!"{what}: complete.suite was {repr complete.suite}"
+            pure (.ok ())
+  let resultA ← checkChacha "override chacha (a)" options.peerPort
+  match resultA with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let resultD ← checkChacha "override chacha (d)" options.peerPort
+  match resultD with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let aesCfg := handshakeConfig "localhost" (some ca) #["h2"] none none #[.aes128GcmSha256]
+  let resultB ← withWireResult options.peerPort2 "H6 incompatible peer" fun wire =>
+    withHandshakeSession aesCfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit => do
+          match reportFirst audit.reports "mutual_suite" with
+          | some "0" => pure ()
+          | some other => return .error s!"the peer reported mutual_suite={other}, expected 0"
+          | none => return .error "the peer report has no mutual_suite"
+          if reportFirst audit.reports "failed" != some "1" then
+            return .error "the incompatible peer did not report a failed handshake"
+          if !(completeEvents audit.events).isEmpty then
+            return .error "a Complete event appeared on the incompatible peer"
+          match checkInitialClientHelloOnly "H6 incompatible peer" audit.events with
+          | .error message => return .error message
+          | .ok () => pure (.ok ())
+  match resultB with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let emptyCfg := handshakeConfig "localhost" (some ca) #["h2"] none none #[]
+  match ← expectNewRefusal emptyCfg .setup true with
+  | .error message => return .fail s!"empty suite list: {message}"
+  | .ok () => return .pass
+
+private def caseH7 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let fixtureBytes ← match requireFixtureExt options with
+    | .ok bytes => pure bytes
+    | .error message => return .fail message
+  if fixtureBytes.isEmpty then
+    return .fail "H7 needs a nonempty --fixture-ext payload"
+  let clientExt : ByteArray := "client-ext-payload".toUTF8
+  let cfg := handshakeConfig "localhost" (some ca) #["h2"] none none
+    #[.aes128GcmSha256, .chacha20Poly1305Sha256] clientExt
+  let result ← withWireResult options.peerPort "H7 peer" fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit => do
+          match audit.error? with
+          | some error => return .error s!"unexpected refusal {describeHandshakeError error}"
+          | none => pure ()
+          if !audit.completed || !audit.peerComplete then
+            return .error "the handshake did not complete on both sides"
+          match reportFirst audit.reports "ch_ext_39_present", reportNat audit.reports "ch_ext_39_len" with
+          | some "1", .ok length =>
+              if length != clientExt.size then
+                return .error s!"the peer parsed a client extension 0x39 of {length} byte(s), expected {clientExt.size}"
+          | some _, .ok _ => return .error "the peer did not see extension 0x39 in the ClientHello"
+          | _, .error message => return .error message
+          | none, _ => return .error "the peer report has no ch_ext_39_present"
+          match reportHexBytes audit.reports "ch_ext_39_hex" with
+          | .error message => return .error message
+          | .ok clientSeen =>
+              if !byteArrayEq clientSeen clientExt then
+                return .error s!"the peer parsed client extension 0x39 as {encodeHex clientSeen}, expected {encodeHex clientExt}"
+          match reportFirst audit.reports "tx_ext_39_present" with
+          | some "1" => pure ()
+          | some _ => return .error "the peer did not send extension 0x39"
+          | none => return .error "the peer report has no tx_ext_39_present"
+          match reportHexBytes audit.reports "tx_ext_39_hex" with
+          | .error message => return .error message
+          | .ok peerSent =>
+              if !byteArrayEq peerSent fixtureBytes then
+                return .error s!"the peer sent extension 0x39 {encodeHex peerSent}, expected {encodeHex fixtureBytes}"
+          match checkSingleComplete audit.events with
+          | .error message => return .error message
+          | .ok complete =>
+              match complete.extensionPayload with
+              | none => return .error "complete.extensionPayload was none"
+              | some payload =>
+                  if !byteArrayEq payload fixtureBytes then
+                    return .error s!"complete.extensionPayload {encodeHex payload} did not equal the fixture payload {encodeHex fixtureBytes}"
+              return .ok ()
+  finishResult result
+
+private def caseH8 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let cfg := handshakeConfig "localhost" (some ca) #["h2"]
+  let result ← withWireResult options.peerPort "H8 peer" fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit => do
+          match audit.error? with
+          | some error => return .error s!"unexpected refusal {describeHandshakeError error}"
+          | none => pure ()
+          if !audit.completed || !audit.peerComplete then
+            return .error "the handshake did not complete on both sides"
+          match reportFirst audit.reports "ch_ext_39_present" with
+          | some "1" => pure ()
+          | some _ => return .error "the peer did not see extension 0x39 in the default ClientHello"
+          | none => return .error "the peer report has no ch_ext_39_present"
+          match reportNat audit.reports "ch_ext_39_len" with
+          | .error message => return .error message
+          | .ok length =>
+              if length != 0 then
+                return .error s!"the peer parsed a client extension 0x39 of {length} byte(s), expected 0"
+          match reportFirst audit.reports "tx_ext_39_present" with
+          | some "1" => pure ()
+          | some _ => return .error "the peer did not send a present extension 0x39"
+          | none => return .error "the peer report has no tx_ext_39_present"
+          match reportNat audit.reports "tx_ext_39_len" with
+          | .error message => return .error message
+          | .ok length =>
+              if length != 0 then
+                return .error s!"the peer sent extension 0x39 of {length} byte(s), expected 0"
+          match checkSingleComplete audit.events with
+          | .error message => return .error message
+          | .ok complete =>
+              match complete.extensionPayload with
+              | none => return .error "complete.extensionPayload was none, expected some empty bytes"
+              | some payload =>
+                  if !payload.isEmpty then
+                    return .error s!"complete.extensionPayload carried {payload.size} byte(s), expected empty"
+              return .ok ()
+  finishResult result
+
+private def caseH10 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let emptyCfg := handshakeConfig "localhost" (some ca) #["h2"]
+  let emptyCfg := { emptyCfg with tls := { emptyCfg.tls with alpn := #[] } }
+  match ← expectNewRefusal emptyCfg .setup true with
+  | .error message => return .fail s!"empty ALPN refusal: {message}"
+  | .ok () => pure ()
+  let controlCfg := handshakeConfig "localhost" (some ca) #["h2"]
+  let result ← withHandshakeSession controlCfg fun session => do
+    match ← Tls.Handshake.drive session with
+    | .error error => return .error s!"control drive refused: {describeHandshakeError error}"
+    | .ok () => do
+        let events ← Tls.Handshake.drain session
+        let outputs := outputChunks events
+        if outputs.isEmpty then
+          return .error "the ALPN control drained no output chunk"
+        let plaintext := concatByPhase outputs .plaintext
+        if plaintext.isEmpty then
+          return .error "the ALPN control drained no plaintext ClientHello"
+        match clientHelloAlpn plaintext with
+        | .error message => return .error message
+        | .ok protocols =>
+            if !protocols.contains "h2" then
+              return .error s!"the ClientHello ALPN offer {protocols} did not contain h2"
+        return .ok ()
+  finishResult result
+
+private def caseH11 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let cfg := handshakeConfig "localhost" (some ca) #["h2"]
+  let refusal ← withWireResult options.peerPort "H11 peer (no ALPN)" fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit => do
+          if !(completeEvents audit.events).isEmpty then
+            return .error "a Complete event appeared even though the peer selected no ALPN"
+          match audit.error? with
+          | some error =>
+              match error with
+              | .refused cause _ =>
+                  if cause != .handshake then
+                    return .error s!"refusal cause was {describeSessionError cause}, expected handshake"
+              | .keyUpdate =>
+                  return .error "refusal was keyUpdate, expected handshake"
+              | .serverCertificate | .serverKey | .serverKeyCheck | .peerCertificateRequired _ =>
+                  return .error s!"refusal was {describeHandshakeError error}, expected handshake"
+          | none =>
+              return .error s!"no typed refusal was observed (completed={audit.completed}, peerFailed={audit.peerFailed}, peerClosed={audit.peerClosed})"
+          match reportHexBytes audit.reports "alpn_hex" with
+          | .error message => return .error message
+          | .ok selected =>
+              if !selected.isEmpty then
+                return .error s!"the fixture selected ALPN bytes {encodeHex selected}, expected none"
+          let driveAction : IO Unit := do
+            let _ ← Tls.Handshake.drive session
+            pure ()
+          match ← captureIOError driveAction with
+          | none => return .error "drive after the ALPN refusal did not fail"
+          | some message =>
+              if !containsSubstring message "Tls.Handshake.drive" || !containsSubstring message "terminal error" then
+                return .error s!"drive after the ALPN refusal failed with '{message}'"
+          pure (.ok ())
+  match refusal with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let control ← runCompleted cfg options.peerPort2 "H11 control (peer selects h2)" (some "h2")
+  match control with
+  | .error message => return .fail message
+  | .ok () => return .pass
+
+private def caseH18 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let cfgRefuse := handshakeConfig "localhost" (some ca) #["h2"]
+  let refusal ← withWireResult options.peerPort "H18 peer (unoffered selection)" fun wire =>
+    withHandshakeSession cfgRefuse fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit => do
+          match audit.error? with
+          | some error =>
+              match error with
+              | .refused cause _ =>
+                  if cause != .handshake then
+                    return .error s!"refusal cause was {describeSessionError cause}, expected handshake"
+              | .keyUpdate =>
+                  return .error "refusal was keyUpdate, expected handshake"
+              | .serverCertificate | .serverKey | .serverKeyCheck | .peerCertificateRequired _ =>
+                  return .error s!"refusal was {describeHandshakeError error}, expected handshake"
+          | none =>
+              return .error s!"no typed refusal was observed (completed={audit.completed}, peerFailed={audit.peerFailed}, peerClosed={audit.peerClosed}, fixture alpn={(reportFirst audit.reports "alpn_hex").getD ""})"
+          if !(completeEvents audit.events).isEmpty then
+            return .error "a Complete event appeared on an unoffered ALPN selection"
+          match reportHexBytes audit.reports "alpn_hex" with
+          | .error message => return .error message
+          | .ok selected =>
+              if !byteArrayEq selected "http/1.1".toUTF8 then
+                return .error s!"the fixture selected ALPN bytes {encodeHex selected}, expected 687474702f312e31"
+          if reportFirst audit.reports "alpn_in_offer" != some "0" then
+            return .error "the fixture did not report the selected protocol as absent from the ClientHello offer"
+          match checkValidOutputNoAlert "H18 unoffered selection" audit.events with
+          | .error message => return .error message
+          | .ok () => pure (.ok ())
+  match refusal with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let cfgControl := handshakeConfig "localhost" (some ca) #["http/1.1"]
+  let control ← withWireResult options.peerPort "H18 peer (offered selection)" fun wire =>
+    withHandshakeSession cfgControl fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit => do
+          match audit.error? with
+          | some error => return .error s!"unexpected refusal {describeHandshakeError error}"
+          | none => pure ()
+          if !audit.completed || !audit.peerComplete then
+            return .error "the control handshake did not complete on both sides"
+          if reportFirst audit.reports "alpn_in_offer" != some "1" then
+            return .error "the fixture did not find the offered selection in the ClientHello"
+          match checkSingleComplete audit.events with
+          | .error message => return .error message
+          | .ok complete =>
+              if complete.alpn != "http/1.1" then
+                return .error s!"complete.alpn was {complete.alpn}, expected http/1.1"
+          pure (.ok ())
+  match control with
+  | .error message => return .fail message
+  | .ok () => return .pass
+
+private def caseH12 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let untrustedAlert ← match requireAlertOption options.untrustedAlert "--untrusted-alert <code>" with
+    | .ok code => pure code
+    | .error message => return .fail message
+  let hostnameAlert ← match requireAlertOption options.hostnameAlert "--hostname-alert <code>" with
+    | .ok code => pure code
+    | .error message => return .fail message
+  let trustedCfg := handshakeConfig "localhost" (some ca)
+  let hostnameCfg := handshakeConfig "other.example" (some ca)
+  let untrusted ← withWireResult options.peerPortUntrusted "H12 untrusted peer" fun wire =>
+    withHandshakeSession trustedCfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit =>
+          match checkRefusalAudit "H12 untrusted CA" audit .untrustedCa (some untrustedAlert) "reference untrusted alert" with
+          | .error message => return .error message
+          | .ok () => pure (.ok ())
+  match untrusted with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let hostname ← withWireResult options.peerPort "H12 trusted peer (hostname mismatch)" fun wire =>
+    withHandshakeSession hostnameCfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit =>
+          match checkRefusalAudit "H12 hostname mismatch" audit .hostnameMismatch (some hostnameAlert) "reference hostname alert" with
+          | .error message => return .error message
+          | .ok () => pure (.ok ())
+  match hostname with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let version ← withWireResult options.peerPortTls12 "H12 TLS 1.2 peer" fun wire =>
+    withHandshakeSession trustedCfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit =>
+          match checkRefusalAudit "H12 TLS 1.2 peer" audit .protocolVersion none "version alert" with
+          | .error message => return .error message
+          | .ok () => pure (.ok ())
+  match version with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let trustedControl ← runCompleted trustedCfg options.peerPort "H12 trusted control" (some "h2")
+  match trustedControl with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let matchControl ← runCompleted trustedCfg options.peerPort "H12 hostname-match control" (some "h2")
+  match matchControl with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let tls13Control ← runCompleted trustedCfg options.peerPort "H12 TLS 1.3 control" (some "h2")
+  match tls13Control with
+  | .error message => return .fail message
+  | .ok () => return .pass
+
+private def caseH13 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let clientCert ← match requireValue options.clientCert "--client-cert <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let clientKey ← match requireValue options.clientKey "--client-key <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let otherKey ← match requireValue options.otherKey "--other-key <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let badCert ← match requireValue options.badCert "--bad-cert <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let badKey ← match requireValue options.badKey "--bad-key <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let checkRefusal (what : String) (cfg : Tls.Handshake.Config) (cause : Tls.Error) :
+      IO (Except String Unit) := do
+    match ← expectNewRefusal cfg cause false with
+    | .error message => pure (.error s!"{what}: {message}")
+    | .ok () => pure (.ok ())
+  match ← checkRefusal "(a) cert without key" (handshakeConfig "localhost" (some ca) #["h2"] (some clientCert) none) .setup with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  match ← checkRefusal "(a) key without cert" (handshakeConfig "localhost" (some ca) #["h2"] none (some clientKey)) .setup with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  match ← checkRefusal "(b) malformed certificate" (handshakeConfig "localhost" (some ca) #["h2"] (some badCert) (some clientKey)) .clientCertificate with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  match ← checkRefusal "(c) malformed key" (handshakeConfig "localhost" (some ca) #["h2"] (some clientCert) (some badKey)) .clientKey with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  match ← checkRefusal "(d) mismatched pair" (handshakeConfig "localhost" (some ca) #["h2"] (some clientCert) (some otherKey)) .clientKeyCheck with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let expectedSubject ← match ← certificateSubject clientCert with
+    | .ok subject => pure subject
+    | .error message => return .fail message
+  let pairCfg := handshakeConfig "localhost" (some ca) #["h2"] (some clientCert) (some clientKey)
+  let verified ← withWireResult options.peerPort "H13 strict peer" fun wire =>
+    withHandshakeSession pairCfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit => do
+          match audit.error? with
+          | some error => return .error s!"(e): unexpected refusal {describeHandshakeError error}"
+          | none => pure ()
+          if !audit.completed || !audit.peerComplete then
+            return .error "(e): the identity handshake did not complete on both sides"
+          match checkSingleComplete audit.events with
+          | .error message => return .error s!"(e): {message}"
+          | .ok _ => pure ()
+          if reportFirst audit.reports "client_cert_present" != some "1" then
+            return .error "(e): the strict peer observed no client certificate"
+          if reportFirst audit.reports "client_verified" != some "1" then
+            return .error "(e): the strict peer did not verify the client certificate"
+          match reportFirst audit.reports "client_subject" with
+          | some subject =>
+              if subject != expectedSubject then
+                return .error s!"(e): strict peer subject '{subject}' did not equal configured certificate subject '{expectedSubject}'"
+          | none => return .error "(e): the peer report has no client_subject"
+          pure (.ok ())
+  match verified with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let noIdentityCfg := handshakeConfig "localhost" (some ca) #["h2"]
+  let noIdentity ← withWireResult options.peerPort "H13 strict peer (no identity)" fun wire =>
+    withHandshakeSession noIdentityCfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit => do
+          match audit.error? with
+          | some error =>
+              match error with
+              | .refused _ _ => pure (.ok ())
+              | .keyUpdate => return .error "(f): observed refusal was keyUpdate"
+              | .serverCertificate | .serverKey | .serverKeyCheck | .peerCertificateRequired _ =>
+                  return .error s!"(f): observed refusal was {describeHandshakeError error}"
+          | none =>
+              if audit.stuck || audit.peerClosed then
+                return .error s!"(f): the no-identity session did not reach a typed outcome (stuck={audit.stuck}, peerClosed={audit.peerClosed})"
+              if audit.completed then
+                match checkSingleComplete audit.events with
+                | .error message => return .error s!"(f): {message}"
+                | .ok _ => pure (.ok ())
+              else
+                return .error s!"(f): observed neither completion nor typed refusal (peerFailed={audit.peerFailed})"
+  match noIdentity with
+  | .error message => return .fail message
+  | .ok () => return .pass
+
+private def caseH14 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let cfg := handshakeConfig "localhost" (some ca) #["h2"]
+  let ticket ← withWireResult options.peerPort "H14 peer (ticket)" fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit => do
+          match audit.error? with
+          | some error => return .error s!"unexpected refusal {describeHandshakeError error}"
+          | none => pure ()
+          if !audit.completed || !audit.peerComplete then
+            return .error "the handshake did not complete on both sides"
+          if reportFirst audit.reports "ch_parsed" != some "1" then
+            return .error "the peer did not parse the ClientHello"
+          if reportFirst audit.reports "ch_parse_ok" != some "1" then
+            return .error "the peer did not cleanly parse the ClientHello through the extension parser"
+          for key in ["ch_ext_35", "ch_ext_41"] do
+            if reportFirst audit.reports key != some "0" then
+              return .error s!"the ClientHello carried {key}={(reportFirst audit.reports key).getD "missing"}, expected 0"
+          if reportFirst audit.reports "control_ch_parse_ok" != some "1" then
+            return .error "the fixture ClientHello parser control did not cleanly parse the synthetic ClientHello"
+          for key in ["control_ch_ext_35", "control_ch_ext_41"] do
+            if reportFirst audit.reports key != some "1" then
+              return .error s!"the fixture ClientHello parser control reported {key}={(reportFirst audit.reports key).getD "missing"}, expected 1"
+          if reportFirst audit.reports "control_without_ch_parse_ok" != some "1" then
+            return .error "the control-without ClientHello did not parse through the fixture ClientHello parser"
+          for key in ["control_without_ch_ext_35", "control_without_ch_ext_41"] do
+            if reportFirst audit.reports key != some "0" then
+              return .error s!"the control-without ClientHello parser reported {key}={(reportFirst audit.reports key).getD "missing"}, expected 0"
+          match checkSingleComplete audit.events with
+          | .error message => return .error message
+          | .ok _ => pure ()
+          let (injected, _) ← requestInjection wire "ticket"
+          if injected.isEmpty then
+            return .error "the fixture injected no NewSessionTicket bytes"
+          match parseHandshakeStream .application injected with
+          | .error message => return .error s!"the injected ticket did not parse: {message}"
+          | .ok [(_, 4, 15)] => pure ()
+          | .ok messages => return .error s!"the injected ticket parsed as {repr messages}, expected one NewSessionTicket"
+          let (error?, newEvents) ← feedPiecesLoop session .application (bytewisePieces injected) #[]
+          match error? with
+          | some error => return .error s!"feeding the injected NewSessionTicket was refused with {describeHandshakeError error}"
+          | none => pure ()
+          if !(completeEvents newEvents).isEmpty then
+            return .error "the injected NewSessionTicket produced another Complete event"
+          if !(secretEvents newEvents).isEmpty then
+            return .error "the injected NewSessionTicket produced a secret event"
+          if newEvents.toList.any (fun event => match event with | .output _ _ => true | _ => false) then
+            return .error "the injected NewSessionTicket produced an output event"
+          if !newEvents.isEmpty then
+            return .error s!"the injected NewSessionTicket produced {newEvents.size} visible event(s)"
+          pure (.ok ())
+  match ticket with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let control ← withWireResult options.peerPort "H14 peer (KeyUpdate control)" fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit => do
+          match audit.error? with
+          | some error => return .error s!"control: unexpected refusal {describeHandshakeError error}"
+          | none => pure ()
+          if !audit.completed || !audit.peerComplete then
+            return .error "control: the handshake did not complete on both sides"
+          let (injected, _) ← requestInjection wire "keyupdate"
+          if injected.isEmpty then
+            return .error "control: the fixture injected no KeyUpdate bytes"
+          match parseHandshakeStream .application injected with
+          | .error message => return .error s!"control: injected KeyUpdate did not parse: {message}"
+          | .ok [(_, 24, 1)] => pure ()
+          | .ok messages => return .error s!"control: injected bytes parsed as {repr messages}, expected one KeyUpdate"
+          let (error?, newEvents) ← feedPiecesLoop session .application [injected] #[]
+          match error? with
+          | some error =>
+              match error with
+              | .keyUpdate =>
+                  if !newEvents.isEmpty then
+                    return .error "control: KeyUpdate produced events before its refusal"
+              | other => return .error s!"control: refusal was {describeHandshakeError other}, expected keyUpdate"
+          | none => return .error "control: feeding the injected KeyUpdate was accepted, expected keyUpdate"
+          pure (.ok ())
+  match control with
+  | .error message => return .fail message
+  | .ok () => return .pass
+
+private def keyUpdateAttempt (cfg : Tls.Handshake.Config) (portText : Option String)
+    (what : String) (splitName : String) (injectionKind : String)
+    (pieces : ByteArray → List ByteArray) : IO (Except String Unit) := do
+  withWireResult portText what fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error s!"{what}: {message}"
+      | .ok audit => do
+          match audit.error? with
+          | some error => return .error s!"{what}: handshake refused {describeHandshakeError error}"
+          | none => pure ()
+          if !audit.completed || !audit.peerComplete then
+            return .error s!"{what}: the handshake did not complete on both sides"
+          let (injected, _) ← requestInjection wire injectionKind
+          if injected.isEmpty then
+            return .error s!"{what}: the fixture injected no bytes"
+          match parseHandshakeStream .application injected with
+          | .error message => return .error s!"{what}: injected bytes did not parse: {message}"
+          | .ok messages =>
+              let expected : List (Tls.Handshake.Phase × Nat × Nat) :=
+                if injectionKind == "ticket+keyupdate" then
+                  [(.application, 4, 15), (.application, 24, 1)]
+                else
+                  [(.application, 24, 1)]
+              if messages != expected then
+                return .error s!"{what} ({splitName}): injected bytes parsed as {repr messages}, expected {repr expected}"
+          let preErrorEvents ← Tls.Handshake.drain session
+          let (error?, newEvents) ← feedPiecesLoop session .application (pieces injected) #[]
+          match error? with
+          | none => return .error s!"{what} ({splitName}): feeding the KeyUpdate was accepted"
+          | some error =>
+              match error with
+              | .keyUpdate =>
+                  match Tls.Handshake.Error.alert? error with
+                  | none => pure ()
+                  | some _ => return .error s!"{what} ({splitName}): keyUpdate carried an alert code"
+              | other =>
+                  return .error s!"{what} ({splitName}): refusal was {describeHandshakeError other}, expected keyUpdate"
+          if !(completeEvents newEvents).isEmpty then
+            return .error s!"{what} ({splitName}): KeyUpdate produced a Complete event"
+          let feedAction : IO Unit := do
+            let _ ← Tls.Handshake.feed session .application (ByteArray.mk #[0x01, 0, 0, 0])
+            pure ()
+          match ← captureIOError feedAction with
+          | none => return .error s!"{what} ({splitName}): feed after KeyUpdate did not fail"
+          | some message =>
+              if !containsSubstring message "Tls.Handshake.feed" || !containsSubstring message "terminal error" then
+                return .error s!"{what} ({splitName}): feed after KeyUpdate failed with '{message}'"
+          let driveAction : IO Unit := do
+            let _ ← Tls.Handshake.drive session
+            pure ()
+          match ← captureIOError driveAction with
+          | none => return .error s!"{what} ({splitName}): drive after KeyUpdate did not fail"
+          | some message =>
+              if !containsSubstring message "Tls.Handshake.drive" || !containsSubstring message "terminal error" then
+                return .error s!"{what} ({splitName}): drive after KeyUpdate failed with '{message}'"
+          let drainedAfter ← Tls.Handshake.drain session
+          if !eventsListEq drainedAfter.toList preErrorEvents.toList then
+            return .error s!"{what} ({splitName}): drain after KeyUpdate did not equal the events queued before the error"
+          pure (.ok ())
+
+private def ticketControlAttempt (cfg : Tls.Handshake.Config) (portText : Option String)
+    (what : String) (splitName : String) (pieces : ByteArray → List ByteArray) :
+    IO (Except String Unit) := do
+  withWireResult portText what fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error s!"{what}: {message}"
+      | .ok audit => do
+          match audit.error? with
+          | some error => return .error s!"{what}: handshake refused {describeHandshakeError error}"
+          | none => pure ()
+          if !audit.completed || !audit.peerComplete then
+            return .error s!"{what}: the handshake did not complete on both sides"
+          let (injected, _) ← requestInjection wire "ticket"
+          if injected.isEmpty then
+            return .error s!"{what}: the fixture injected no control bytes"
+          match parseHandshakeStream .application injected with
+          | .error message => return .error s!"{what}: control bytes did not parse: {message}"
+          | .ok [(_, 4, 15)] => pure ()
+          | .ok messages => return .error s!"{what}: control bytes parsed as {repr messages}, expected one NewSessionTicket"
+          let body := injected.extract 4 injected.size
+          if !body.toList.any (fun byte => byte.toNat == 24) then
+            return .error s!"{what}: the control message body does not contain byte 24"
+          let (error?, newEvents) ← feedPiecesLoop session .application (pieces injected) #[]
+          match error? with
+          | none => pure ()
+          | some error =>
+              return .error s!"{what} ({splitName}): non-KeyUpdate control was refused {describeHandshakeError error}"
+          if !(completeEvents newEvents).isEmpty then
+            return .error s!"{what} ({splitName}): the non-KeyUpdate control produced a Complete event"
+          pure (.ok ())
+
+private def caseH15 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let cfg := handshakeConfig "localhost" (some ca) #["h2"]
+  let whole : ByteArray → List ByteArray := fun bytes => [bytes]
+  let insideHeader : ByteArray → List ByteArray := fun bytes => splitAtCut bytes 2
+  let headerBody : ByteArray → List ByteArray := fun bytes => splitAtCut bytes 4
+  let splits : List (String × String × (ByteArray → List ByteArray)) := [
+    ("whole", "keyupdate", whole),
+    ("bytewise", "keyupdate", bytewisePieces),
+    ("inside-header", "keyupdate", insideHeader),
+    ("header-body", "keyupdate", headerBody),
+    ("concatenated", "ticket+keyupdate", whole)]
+  for (splitName, injection, pieces) in splits do
+    match ← keyUpdateAttempt cfg options.peerPort s!"H15 {splitName}" splitName injection pieces with
+    | .error message => return .fail message
+    | .ok () => pure ()
+  let controls : List (String × (ByteArray → List ByteArray)) := [
+    ("whole", whole),
+    ("bytewise", bytewisePieces),
+    ("inside-header", insideHeader),
+    ("header-body", headerBody)]
+  for (splitName, pieces) in controls do
+    match ← ticketControlAttempt cfg options.peerPort s!"H15 control {splitName}" splitName pieces with
+    | .error message => return .fail message
+    | .ok () => pure ()
+  return .pass
+
+private def caseH16 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let badCert ← match requireValue options.badCert "--bad-cert <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let clientKey ← match requireValue options.clientKey "--client-key <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let abortCfg := handshakeConfig "localhost" (some ca) #["h2"]
+  let abortResult ← withWireResult options.peerPort "H16 abort peer" fun _wire =>
+      withHandshakeSession abortCfg fun session => do
+        match ← Tls.Handshake.drive session with
+        | .error error => return .error s!"abort path: initial drive refused {describeHandshakeError error}"
+        | .ok () => do
+            Tls.Handshake.abort session
+            let afterAbort ← Tls.Handshake.drain session
+            if !afterAbort.isEmpty then
+              return .error s!"abort path: drain after abort returned {afterAbort.size} event(s)"
+            Tls.Handshake.abort session
+            let feedAction : IO Unit := do
+              let _ ← Tls.Handshake.feed session .plaintext (ByteArray.mk #[0x01, 0, 0, 0])
+              pure ()
+            match ← captureIOError feedAction with
+            | none => return .error "abort path: feed after abort did not fail"
+            | some message =>
+                if !containsSubstring message "Tls.Handshake.feed" || !containsSubstring message "aborted" then
+                  return .error s!"abort path: feed after abort failed with '{message}'"
+                let driveAction : IO Unit := do
+                  let _ ← Tls.Handshake.drive session
+                  pure ()
+                match ← captureIOError driveAction with
+                | none => return .error "abort path: drive after abort did not fail"
+                | some driveMessage =>
+                    if !containsSubstring driveMessage "Tls.Handshake.drive" || !containsSubstring driveMessage "aborted" then
+                      return .error s!"abort path: drive after abort failed with '{driveMessage}'"
+                    Tls.Handshake.free session
+                    Tls.Handshake.free session
+                    match ← captureIOError (Tls.Handshake.drain session) with
+                    | none => return .error "abort path: drain after free did not fail"
+                    | some drainMessage =>
+                        if !containsSubstring drainMessage "Tls.Handshake.drain" || !containsSubstring drainMessage "freed" then
+                          return .error s!"abort path: drain after free failed with '{drainMessage}'"
+                        pure (.ok ())
+  match abortResult with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let controlResult ← withWireResult options.peerPort2 "H16 control peer" fun wire =>
+      withHandshakeSession abortCfg fun session => do
+        match ← Tls.Handshake.drive session with
+        | .error error => return .error s!"control path: initial drive refused {describeHandshakeError error}"
+        | .ok () => do
+            let events ← Tls.Handshake.drain session
+            let outputs := outputChunks events
+            if outputs.isEmpty then
+              return .error "control path: no output was queued by the drive"
+            let plaintext := concatByPhase outputs .plaintext
+            if plaintext.isEmpty then
+              return .error "control path: no plaintext ClientHello output was queued"
+            match parseClientHelloKind plaintext with
+            | .error message => return .error s!"control path: queued output did not parse as a ClientHello: {message}"
+            | .ok _ =>
+                for (phase, bytes) in outputs do
+                  wireSend wire 'M' (handshakePhaseTag phase) bytes
+                wireSend wire 'F' 0 ByteArray.empty
+                let (reports, _) ← collectReportsUntilW wire [] false 4096
+                let rx ← match reportMessageLog reports "rx_msg" with
+                  | .error message => return .error s!"control path: {message}"
+                  | .ok messages => pure messages
+                if !(rx.any (fun (_, msgType, _) => msgType == 1)) then
+                  return .error s!"control path: the fixture server received no ClientHello message: {repr rx}"
+                pure (.ok ())
+  match controlResult with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let badNewCfg := handshakeConfig "localhost" (some ca) #["h2"] (some badCert) (some clientKey)
+  match ← expectNewRefusal badNewCfg .clientCertificate false with
+  | .error message => return .fail s!"failed creation path: {message}"
+  | .ok () => pure ()
+  let emptyCfg := handshakeConfig "localhost" (some ca) #[] 
+  match ← expectNewRefusal emptyCfg .setup true with
+  | .error message => return .fail s!"setup refusal path: {message}"
+  | .ok () => pure ()
+  let refusalCfg := handshakeConfig "localhost" (some ca) #["h2"]
+  let refusal ← withWireResult options.peerPortUntrusted "H16 untrusted peer" fun wire =>
+    withHandshakeSession refusalCfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error message
+      | .ok audit => do
+          match audit.error? with
+          | some (.refused .untrustedCa _) => pure (.ok ())
+          | some error => return .error s!"refusal path: refusal was {describeHandshakeError error}, expected untrustedCa"
+          | none => return .error "refusal path: no typed refusal was observed"
+  match refusal with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let completed ← runCompleted (handshakeConfig "localhost" (some ca) #["h2"]) options.peerPort "H16 completed path"
+  match completed with
+  | .error message => return .fail message
+  | .ok () => return .pass
+
+private def caseH19 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (serverCert, serverKey) ← match requireServerPaths options with
+    | .ok paths => pure paths
+    | .error message => return .fail message
+  let fixtureBytes ← match requireFixtureExt options with
+    | .ok bytes => pure bytes
+    | .error message => return .fail message
+  let serverExt : ByteArray := "server-ext-payload".toUTF8
+  let cfg := serverHandshakeConfig "" (some ca) (some serverCert) (some serverKey)
+    #["h2", "http/1.1"] #[.aes128GcmSha256, .chacha20Poly1305Sha256] serverExt
+  match ← runServerAudit cfg options.peerPort "H19 fixture client" 0 with
+  | .error message => return .fail message
+  | .ok audit =>
+      match checkServerAuditCompleted "H19" audit with
+      | .error message => return .fail message
+      | .ok complete => do
+          let check : Except String Unit := do
+            if complete.alpn != "h2" then
+              throw s!"H19: complete.alpn was {complete.alpn}, expected h2 (the server's first preference)"
+            match suiteFromReport audit.reports with
+            | .error message => throw s!"H19: {message}"
+            | .ok fixtureSuite =>
+                if complete.suite != fixtureSuite then
+                  throw s!"H19: complete.suite was {repr complete.suite}, the fixture negotiated {repr fixtureSuite}"
+            match complete.extensionPayload with
+            | none => throw "H19: complete.extensionPayload was none, expected the fixture client's payload"
+            | some payload =>
+                if !byteArrayEq payload fixtureBytes then
+                  throw s!"H19: complete.extensionPayload {encodeHex payload} did not equal the fixture client's payload {encodeHex fixtureBytes}"
+            match reportHexBytes audit.reports "alpn_hex" with
+            | .error message => throw s!"H19: {message}"
+            | .ok selected =>
+                if !byteArrayEq selected "h2".toUTF8 then
+                  throw s!"H19: the fixture client reported selected ALPN {encodeHex selected}, expected h2"
+                if reportFirst audit.reports "alpn_in_offer" != some "1" then
+                  throw "H19: the selected ALPN was not among the fixture's parsed ClientHello offers"
+            let offers ← reportHexList audit.reports "ch_alpn_offer"
+            match offers with
+            | first :: _ =>
+                if !byteArrayEq first "http/1.1".toUTF8 then
+                  throw s!"H19: the fixture's first offered ALPN was {encodeHex first}, expected http/1.1 (the client's first preference)"
+                if !offers.any (fun bytes => byteArrayEq bytes "h2".toUTF8) then
+                  throw "H19: the fixture client did not offer h2"
+            | [] => throw "H19: the fixture parsed no ClientHello ALPN offers"
+            if reportFirst audit.reports "ch_parse_ok" != some "1" then
+              throw "H19: the fixture did not parse the ClientHello"
+            if reportFirst audit.reports "complete" != some "1" then
+              throw "H19: the fixture client did not report completion"
+            checkServerCertVerified "H19" audit.reports
+            if reportFirst audit.reports "client_cert_sent" != some "1" then
+              throw "H19: the fixture client sent no client certificate"
+            pure ()
+          match check with
+          | .error message => return .fail message
+          | .ok () => return .pass
+
+private def caseH20 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (serverCert, serverKey) ← match requireServerPaths options with
+    | .ok paths => pure paths
+    | .error message => return .fail message
+  let cfg := serverHandshakeConfig "" (some ca) (some serverCert) (some serverKey)
+    #["h2", "http/1.1"] #[.aes128GcmSha256, .chacha20Poly1305Sha256]
+    "server-ext-payload".toUTF8
+  match ← runServerAudit cfg options.peerPort "H20 fixture client" 0 with
+  | .error message => return .fail message
+  | .ok audit =>
+      match checkServerAuditCompleted "H20" audit with
+      | .error message => return .fail message
+      | .ok _ => do
+          let check : Except String Unit := do
+            match checkOutputOrder audit.events with
+            | .error message => throw s!"H20: {message}"
+            | .ok () => pure ()
+            let outputs := outputChunks audit.events
+            match outputs with
+            | [] => throw "H20: no outbound chunk was drained"
+            | (firstPhase, firstBytes) :: _ =>
+                if firstPhase != .plaintext then
+                  throw s!"H20: the first outbound chunk was tagged {repr firstPhase}, expected plaintext"
+                if firstBytes.isEmpty then
+                  throw "H20: the first outbound chunk carried no bytes"
+                if firstBytes.get! 0 == 0x16 then
+                  throw "H20: the first outbound chunk began with a TLS record header byte 0x16"
+                if firstBytes.get! 0 != 2 then
+                  throw s!"H20: the first outbound chunk began with handshake type {(firstBytes.get! 0).toNat}, expected ServerHello (2)"
+            for (_, bytes) in outputs do
+              if !bytes.isEmpty then
+                let first := bytes.get! 0
+                if first == 0x15 || first == 0x16 then
+                  throw s!"H20: an output chunk began with record content type {(first.toNat)}, not a TLSHandshake message"
+            let plaintext := concatByPhase outputs .plaintext
+            if plaintext.isEmpty || plaintext.get! 0 != 2 then
+              throw "H20: the plaintext phase did not concatenate to a ServerHello message"
+            let messages ← parseOutputsByPhase outputs
+            if messages.isEmpty then
+              throw "H20: the concatenated per-phase output parsed to no TLSHandshake message"
+            let expected := messages.map (fun (phase, msgType, length) => (phaseNum phase, msgType, length))
+            let peerMessages ← reportMessageLog audit.reports "rx_msg"
+            if expected != peerMessages then
+              throw s!"H20: the fixture client parsed server messages {peerMessages}, the server drained {expected}"
+            if reportFirst audit.reports "rx_frame_ok" != some "1" then
+              throw "H20: the fixture client's handshake-message parser did not consume the stream cleanly"
+            if reportFirst audit.reports "complete" != some "1" then
+              throw "H20: the fixture client did not complete"
+            pure ()
+          match check with
+          | .error message => return .fail message
+          | .ok () => return .pass
+
+private def caseH21 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (serverCert, serverKey) ← match requireServerPaths options with
+    | .ok paths => pure paths
+    | .error message => return .fail message
+  let keylogPath ← match requireValue options.keylog "--keylog <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let keylogAltPath ← match requireValue options.keylogAlt "--keylog-alt <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let cfg := serverHandshakeConfig "" (some ca) (some serverCert) (some serverKey)
+    #["h2", "http/1.1"] #[.aes128GcmSha256, .chacha20Poly1305Sha256]
+    "server-ext-payload".toUTF8
+  let checkHandshake (what : String) (audit : HandshakeAudit) : Except String Unit := do
+    match audit.error? with
+    | some error => throw s!"{what}: unexpected refusal {describeHandshakeError error}"
+    | none => pure ()
+    if audit.stuck then throw s!"{what}: {audit.stuckReason}"
+    if audit.peerClosed then throw s!"{what}: the fixture client closed before completion"
+    if !audit.completed then throw s!"{what}: the server never reported completion"
+    if !audit.peerComplete then throw s!"{what}: the fixture client never reported completion"
+    let _ ← checkSingleComplete audit.events
+    pure ()
+  let preTurn : Tls.Handshake.Session → IO (Except String Unit) := fun session => do
+    let sample := ByteArray.mk #[0x01, 0x00, 0x00, 0x00]
+    match ← Tls.Handshake.feed session .early sample with
+    | .error error =>
+        if error != .refused .handshake none then
+          return .error s!"H21: feeding the early phase refused as {describeHandshakeError error}, expected refused(handshake, alert=none)"
+    | .ok () => return .error "H21: feeding the early phase was accepted"
+    match ← Tls.Handshake.feed session .application sample with
+    | .error error =>
+        if error != .refused .handshake none then
+          return .error s!"H21: feeding the application phase before input refused as {describeHandshakeError error}, expected refused(handshake, alert=none)"
+    | .ok () => return .error "H21: feeding the application phase before input was accepted"
+    let drained ← Tls.Handshake.drain session
+    if !drained.isEmpty then
+      return .error "H21: a refused phase feed queued events"
+    match ← Tls.Handshake.drive session with
+    | .error error => return .error s!"H21: drive after refused phase feeds failed: {describeHandshakeError error}"
+    | .ok () => pure (.ok ())
+  let runA ← runServerAudit cfg options.peerPort "H21 client peer (whole)" 0 (some preTurn)
+  let eventsA ← match runA with
+    | .error message => return .fail message
+    | .ok audit =>
+        match checkHandshake "H21 whole run" audit with
+        | .error message => return .fail message
+        | .ok () =>
+            match checkServerOutboundMatchesPeer "H21 whole run" audit.events audit.reports with
+            | .error message => return .fail message
+            | .ok () =>
+                match ← checkSecretsAgainstKeylog "H21 whole run" audit.events keylogPath with
+                | .error message => return .fail message
+                | .ok () => pure audit.events
+  let runB ← runServerAudit cfg options.peerPort2 "H21 client peer (byte-split)" 1
+  let eventsB ← match runB with
+    | .error message => return .fail message
+    | .ok audit =>
+        match checkHandshake "H21 byte-split run" audit with
+        | .error message => return .fail message
+        | .ok () =>
+            match checkServerOutboundMatchesPeer "H21 byte-split run" audit.events audit.reports with
+            | .error message => return .fail message
+            | .ok () =>
+                match ← checkSecretsAgainstKeylog "H21 byte-split run" audit.events keylogAltPath with
+                | .error message => return .fail message
+                | .ok () => pure audit.events
+  let check : Except String Unit := do
+    match checkSingleComplete eventsA, checkSingleComplete eventsB with
+    | .ok completeA, .ok completeB =>
+        if completeA.alpn != completeB.alpn || completeA.suite != completeB.suite then
+          throw s!"H21: the two runs reported different completions: alpn {completeA.alpn}/{completeB.alpn}, suite {repr completeA.suite}/{repr completeB.suite}"
+        match completeA.extensionPayload, completeB.extensionPayload with
+        | some left, some right =>
+            if !byteArrayEq left right then
+              throw "H21: the two runs reported different extension payloads"
+        | none, none => pure ()
+        | _, _ => throw "H21: the two runs disagreed on extension payload presence"
+    | .error message, _ => throw message
+    | _, .error message => throw message
+    let secretsA := secretEvents eventsA
+    let secretsB := secretEvents eventsB
+    if secretsA.length != secretsB.length then
+      throw s!"H21: the whole and byte-split runs produced {secretsA.length} and {secretsB.length} secret events"
+    let rec compareSecrets (left right : List Tls.Handshake.Secret) : Except String Unit := do
+      match left, right with
+      | [], [] => pure ()
+      | a :: as, b :: bs =>
+          if a.phase != b.phase || a.direction != b.direction || a.suite != b.suite then
+            throw "H21: the two runs produced a secret at a different phase, direction, or suite"
+          if a.bytes.size != b.bytes.size then
+            throw s!"H21: the two runs produced secret lengths of {a.bytes.size} and {b.bytes.size} for {repr a.phase}/{repr a.direction}"
+          compareSecrets as bs
+      | _, _ => throw "H21: the two runs produced different secret sequences"
+    compareSecrets secretsA secretsB
+    pure ()
+  match check with
+  | .error message => return .fail message
+  | .ok () => return .pass
+
+private def caseH22 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (serverCert, serverKey) ← match requireServerPaths options with
+    | .ok paths => pure paths
+    | .error message => return .fail message
+  let keylogPath ← match requireValue options.keylog "--keylog <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let keylogAltPath ← match requireValue options.keylogAlt "--keylog-alt <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let runSuite (portText : Option String) (logPath : String) (what : String)
+      (suites : Array Tls.Handshake.CipherSuite) (expected : Tls.Handshake.CipherSuite) :
+      IO (Except String Unit) := do
+    let cfg := serverHandshakeConfig "" (some ca) (some serverCert) (some serverKey)
+      #["h2"] suites "server-ext-payload".toUTF8
+    match ← runServerAudit cfg portText what 0 with
+    | .error message => return .error s!"{what}: {message}"
+    | .ok audit =>
+        match checkServerAuditCompleted what audit with
+        | .error message => return .error message
+        | .ok complete => do
+            if complete.suite != expected then
+              return .error s!"{what}: complete.suite was {repr complete.suite}, expected {repr expected}"
+            match suiteFromReport audit.reports with
+            | .error message => return .error s!"{what}: {message}"
+            | .ok fixtureSuite =>
+                if fixtureSuite != expected then
+                  return .error s!"{what}: the fixture negotiated {repr fixtureSuite}, expected {repr expected}"
+            let secrets := secretEvents audit.events
+            if secrets.isEmpty then
+              return .error s!"{what}: no Event.secret was drained"
+            let expectedPairs : List (Tls.Handshake.Phase × Tls.Handshake.Direction) := [
+              (.handshake, .clientToServer), (.handshake, .serverToClient),
+              (.application, .clientToServer), (.application, .serverToClient)]
+            for (phase, direction) in expectedPairs do
+              if !secrets.any (fun secret => secret.phase == phase && secret.direction == direction) then
+                return .error s!"{what}: no secret was drained for {repr phase}/{repr direction}"
+            let keylogCheck ← checkSecretsAgainstKeylog what audit.events logPath (some expected)
+            match keylogCheck with
+            | .error message => return .error message
+            | .ok () => pure (.ok ())
+  match ← runSuite options.peerPort keylogPath "default suite run"
+      #[.aes128GcmSha256, .chacha20Poly1305Sha256] .aes128GcmSha256 with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  match ← runSuite options.peerPort2 keylogAltPath "sha384 suite run"
+      #[.aes256GcmSha384] .aes256GcmSha384 with
+  | .error message => return .fail message
+  | .ok () => return .pass
+
+private def caseH23 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (serverCert, serverKey) ← match requireServerPaths options with
+    | .ok paths => pure paths
+    | .error message => return .fail message
+  let fixtureBytes ← match requireFixtureExt options with
+    | .ok bytes => pure bytes
+    | .error message => return .fail message
+  let serverExt : ByteArray := "server-ext-payload".toUTF8
+  let runCase (portText : Option String) (what : String) (localServerExt : ByteArray)
+      (expectedClient : ByteArray) (expectedClientLen : Nat)
+      (expectedServerLen : Nat) : IO (Except String Unit) := do
+    let cfg := serverHandshakeConfig "" (some ca) (some serverCert) (some serverKey)
+      #["h2"] #[.aes128GcmSha256, .chacha20Poly1305Sha256] localServerExt
+    match ← runServerAudit cfg portText what 0 with
+    | .error message => return .error s!"{what}: {message}"
+    | .ok audit =>
+        match checkServerAuditCompleted what audit with
+        | .error message => return .error message
+        | .ok complete => do
+            match checkNoPeerPayloadBeforeComplete what audit.events with
+            | .error message => return .error message
+            | .ok () => pure ()
+            match complete.extensionPayload with
+            | none => return .error s!"{what}: complete.extensionPayload was none, expected a present payload"
+            | some payload =>
+                if !byteArrayEq payload expectedClient then
+                  return .error s!"{what}: complete.extensionPayload {encodeHex payload} did not equal the client's sent bytes {encodeHex expectedClient}"
+            if reportFirst audit.reports "rx_ee_ext_39_present" != some "1" then
+              return .error s!"{what}: the fixture client did not observe server extension 0x39"
+            match reportNat audit.reports "rx_ee_ext_39_len" with
+            | .error message => return .error s!"{what}: {message}"
+            | .ok length =>
+                if length != expectedServerLen then
+                  return .error s!"{what}: the fixture observed server extension 0x39 of {length} byte(s), expected {expectedServerLen}"
+            match reportHexBytes audit.reports "rx_ee_ext_39_hex" with
+            | .error message => return .error s!"{what}: {message}"
+            | .ok seenServer =>
+                if !byteArrayEq seenServer localServerExt then
+                  return .error s!"{what}: the fixture observed server extension 0x39 {encodeHex seenServer}, expected {encodeHex localServerExt}"
+            if reportFirst audit.reports "ch_ext_39_present" != some "1" then
+              return .error s!"{what}: the fixture did not send extension 0x39 in its ClientHello"
+            match reportNat audit.reports "ch_ext_39_len" with
+            | .error message => return .error s!"{what}: {message}"
+            | .ok length =>
+                if length != expectedClientLen then
+                  return .error s!"{what}: the fixture sent client extension 0x39 of {length} byte(s), expected {expectedClientLen}"
+            match reportHexBytes audit.reports "ch_ext_39_hex" with
+            | .error message => return .error s!"{what}: {message}"
+            | .ok sentClient =>
+                if !byteArrayEq sentClient expectedClient then
+                  return .error s!"{what}: the fixture sent client extension 0x39 {encodeHex sentClient}, expected {encodeHex expectedClient}"
+            if reportFirst audit.reports "complete" != some "1" then
+              return .error s!"{what}: the fixture client did not complete"
+            pure (.ok ())
+  match ← runCase options.peerPort "H23 empty local payload, nonempty client payload"
+      ByteArray.empty fixtureBytes fixtureBytes.size 0 with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  match ← runCase options.peerPort2 "H23 nonempty local payload, present-empty client payload"
+      serverExt ByteArray.empty 0 serverExt.size with
+  | .error message => return .fail message
+  | .ok () => return .pass
+
+private def caseH24 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (serverCert, serverKey) ← match requireServerPaths options with
+    | .ok paths => pure paths
+    | .error message => return .fail message
+  let checkRefusal (portText : Option String) (offerHex : Option String)
+      (expectedAlert : Option UInt8) (what : String) :
+      IO (Except String Unit) := do
+    let cfg := serverHandshakeConfig "" (some ca) (some serverCert) (some serverKey) #["h2"]
+    withWireResult portText what fun wire =>
+      withHandshakeSession cfg fun session => do
+        match ← pumpHandshakeWire session wire 0 32 with
+        | .error message => return .error s!"{what}: {message}"
+        | .ok audit => do
+            match audit.error? with
+            | some (.refused .handshake alert) =>
+                match expectedAlert, alert with
+                | some expected, some code =>
+                    if code != expected then
+                      return .error s!"{what}: refusal alert was {code.toNat}, expected no_application_protocol ({expected.toNat})"
+                | some expected, none =>
+                    return .error s!"{what}: refusal carried no alert code, expected no_application_protocol ({expected.toNat})"
+                | none, none => pure ()
+                | none, some code =>
+                    return .error s!"{what}: refusal carried alert code {code.toNat}, expected none"
+            | some error =>
+                let expectedText := match expectedAlert with
+                  | none => "none"
+                  | some code => toString code.toNat
+                return .error s!"{what}: refusal was {describeHandshakeError error}, expected refused(handshake, alert={expectedText})"
+            | none =>
+                return .error s!"{what}: no typed refusal was observed (completed={audit.completed}, peerFailed={audit.peerFailed})"
+            if !(completeEvents audit.events).isEmpty then
+              return .error s!"{what}: a Complete event appeared on an ALPN refusal"
+            match offerHex with
+            | some expectedHex =>
+                let expected ← match decodeHexValue expectedHex with
+                  | .error message => return .error s!"{what}: {message}"
+                  | .ok bytes => pure bytes
+                let offers ← match reportHexList audit.reports "ch_alpn_offer" with
+                  | .error message => return .error s!"{what}: {message}"
+                  | .ok offers => pure offers
+                match offers with
+                | [only] =>
+                    if !byteArrayEq only expected then
+                      return .error s!"{what}: the fixture offered {encodeHex only}, expected {encodeHex expected}"
+                | _ => return .error s!"{what}: the fixture reported {offers.length} ALPN offers, expected one"
+            | none =>
+                match reportNat audit.reports "ch_alpn_count" with
+                | .error message => return .error s!"{what}: {message}"
+                | .ok count =>
+                    if count != 0 then
+                      return .error s!"{what}: the fixture offered {count} ALPN protocol(s), expected no ALPN extension"
+            let driveAction : IO Unit := do
+              let _ ← Tls.Handshake.drive session
+              pure ()
+            match ← captureIOError driveAction with
+            | none => return .error s!"{what}: drive after the ALPN refusal did not fail"
+            | some message =>
+                if !containsSubstring message "Tls.Handshake.drive" || !containsSubstring message "terminal error" then
+                  return .error s!"{what}: drive after the ALPN refusal failed with '{message}'"
+            pure (.ok ())
+  let mut failures : List String := []
+  match ← checkRefusal options.peerPort (some "687474702f312e31") (some 120) "H24 (a) no common ALPN" with
+  | .error message => failures := failures ++ [message]
+  | .ok () => pure ()
+  match ← checkRefusal options.peerPort2 none none "H24 (b) client offers no ALPN" with
+  | .error message => failures := failures ++ [message]
+  | .ok () => pure ()
+  let emptyCfg := serverHandshakeConfig "" (some ca) (some serverCert) (some serverKey) #[]
+  match ← expectNewExact emptyCfg "H24 (c) empty server ALPN configuration" (.refused .setup none) with
+  | .error message => failures := failures ++ [message]
+  | .ok () => pure ()
+  let controlCfg := serverHandshakeConfig "" (some ca) (some serverCert) (some serverKey) #["h2"]
+  match ← runServerAudit controlCfg options.peerPort3 "H24 (d) positive control" 0 with
+  | .error message => failures := failures ++ [s!"H24 (d): {message}"]
+  | .ok audit =>
+      match checkServerAuditCompleted "H24 (d) positive control" audit with
+      | .error message => failures := failures ++ [message]
+      | .ok complete => do
+          let check : Except String Unit := do
+            if complete.alpn != "h2" then
+              throw s!"H24 (d): complete.alpn was {complete.alpn}, expected h2"
+            match reportHexBytes audit.reports "alpn_hex" with
+            | .error message => throw s!"H24 (d): {message}"
+            | .ok selected =>
+                if !byteArrayEq selected "h2".toUTF8 then
+                  throw s!"H24 (d): the fixture client reported selected ALPN {encodeHex selected}, expected h2"
+            if reportFirst audit.reports "alpn_in_offer" != some "1" then
+              throw "H24 (d): the fixture did not find the selected ALPN in its offer"
+            if reportFirst audit.reports "complete" != some "1" then
+              throw "H24 (d): the fixture client did not complete"
+            checkServerCertVerified "H24 (d)" audit.reports
+            if reportFirst audit.reports "client_cert_sent" != some "1" then
+              throw "H24 (d): the fixture client sent no client certificate"
+            pure ()
+          match check with
+          | .error message => failures := failures ++ [message]
+          | .ok () => pure ()
+  if failures.isEmpty then
+    return .pass
+  else
+    return .fail (joinReasons failures)
+
+private def caseH25 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (serverCert, serverKey) ← match requireServerPaths options with
+    | .ok paths => pure paths
+    | .error message => return .fail message
+  let missingAlert ← match requireAlertOption options.peerCertRequiredAlert "--peer-cert-required-alert <code>" with
+    | .ok code => pure code
+    | .error message => return .fail message
+  let untrustedAlert ← match requireAlertOption options.clientUntrustedAlert "--client-untrusted-alert <code>" with
+    | .ok code => pure code
+    | .error message => return .fail message
+  let cfg := serverHandshakeConfig "" (some ca) (some serverCert) (some serverKey) #["h2"]
+  match ← runServerAudit cfg options.peerPort "H25 (a) missing client certificate" 0 with
+  | .error message => return .fail message
+  | .ok audit => do
+      match audit.error? with
+      | some (.peerCertificateRequired (some code)) =>
+          if code.toNat != missingAlert then
+            return .fail s!"H25 (a): refusal alert was {code.toNat}, reference server missing-identity alert was {missingAlert}"
+      | some (.peerCertificateRequired none) =>
+          return .fail "H25 (a): refusal carried no alert code"
+      | some error =>
+          return .fail s!"H25 (a): refusal was {describeHandshakeError error}, expected peerCertificateRequired"
+      | none =>
+          return .fail s!"H25 (a): no typed refusal was observed (completed={audit.completed}, peerFailed={audit.peerFailed})"
+      if !(completeEvents audit.events).isEmpty then
+        return .fail "H25 (a): a Complete event appeared on a refused handshake"
+      match checkValidServerOutputNoAlert "H25 (a)" audit.events with
+      | .error message => return .fail message
+      | .ok () => pure ()
+  match ← runServerAudit cfg options.peerPort2 "H25 (b) untrusted client chain" 0 with
+  | .error message => return .fail message
+  | .ok audit => do
+      match audit.error? with
+      | some (.refused .untrustedCa (some code)) =>
+          if code.toNat != untrustedAlert then
+            return .fail s!"H25 (b): refusal alert was {code.toNat}, reference server untrusted-chain alert was {untrustedAlert}"
+      | some (.refused .untrustedCa none) =>
+          return .fail "H25 (b): refusal carried no alert code"
+      | some error =>
+          return .fail s!"H25 (b): refusal was {describeHandshakeError error}, expected refused(untrustedCa)"
+      | none =>
+          return .fail s!"H25 (b): no typed refusal was observed (completed={audit.completed}, peerFailed={audit.peerFailed})"
+      if !(completeEvents audit.events).isEmpty then
+        return .fail "H25 (b): a Complete event appeared on a refused handshake"
+      match checkValidServerOutputNoAlert "H25 (b)" audit.events with
+      | .error message => return .fail message
+      | .ok () => pure ()
+  match ← runServerAudit cfg options.peerPort3 "H25 (c) valid client identity" 0 with
+  | .error message => return .fail message
+  | .ok audit => do
+      match checkServerAuditCompleted "H25 (c) valid client identity" audit with
+      | .error message => return .fail message
+      | .ok complete => do
+          let check : Except String Unit := do
+            if complete.alpn != "h2" then
+              throw s!"H25 (c): complete.alpn was {complete.alpn}, expected h2"
+            checkServerCertVerified "H25 (c)" audit.reports
+            if reportFirst audit.reports "client_cert_sent" != some "1" then
+              throw "H25 (c): the fixture client sent no client certificate"
+            if reportFirst audit.reports "complete" != some "1" then
+              throw "H25 (c): the fixture client did not complete"
+            pure ()
+          match check with
+          | .error message => return .fail message
+          | .ok () => return .pass
+
+private def caseH26 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (serverCert, serverKey) ← match requireServerPaths options with
+    | .ok paths => pure paths
+    | .error message => return .fail message
+  let serverBadCert ← match requireValue options.serverBadCert "--server-bad-cert <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let serverBadKey ← match requireValue options.serverBadKey "--server-bad-key <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let otherKey ← match requireValue options.otherKey "--other-key <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let clientCert ← match requireValue options.clientCert "--client-cert <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let clientKey ← match requireValue options.clientKey "--client-key <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let families : List (String × Tls.Handshake.Config × Tls.Handshake.Error) := [
+    ("H26 (a1) server cert without key",
+     serverHandshakeConfig "" (some ca) (some serverCert) none #["h2"],
+     .refused .setup none),
+    ("H26 (a2) server key without cert",
+     serverHandshakeConfig "" (some ca) none (some serverKey) #["h2"],
+     .refused .setup none),
+    ("H26 (a3) neither server cert nor key",
+     serverHandshakeConfig "" (some ca) none none #["h2"],
+     .refused .setup none),
+    ("H26 (b) malformed server certificate",
+     serverHandshakeConfig "" (some ca) (some serverBadCert) (some serverKey) #["h2"],
+     .serverCertificate),
+    ("H26 (c) malformed server key",
+     serverHandshakeConfig "" (some ca) (some serverCert) (some serverBadKey) #["h2"],
+     .serverKey),
+    ("H26 (d) mismatched server cert and key",
+     serverHandshakeConfig "" (some ca) (some serverCert) (some otherKey) #["h2"],
+     .serverKeyCheck),
+    ("H26 (e) server role with client identity fields",
+     serverHandshakeConfig "" (some ca) (some serverCert) (some serverKey) #["h2"]
+       #[.aes128GcmSha256, .chacha20Poly1305Sha256] ByteArray.empty (some clientCert) (some clientKey),
+     .refused .setup none),
+    ("H26 (f) server role with empty cipher suites",
+     serverHandshakeConfig "" (some ca) (some serverCert) (some serverKey) #["h2"] #[],
+     .refused .setup none)]
+  for (what, cfg, expected) in families do
+    match ← expectRefusedNoPeerBytes cfg options.peerPort what expected with
+    | .error message => return .fail message
+    | .ok () => pure ()
+  let clientRefusals : IO (Except String Unit) := do
+    withWireResult options.peerPort2 "H26 (i) fixture server" fun wire => do
+      let base := handshakeConfig "localhost" (some ca) #["h2"]
+      let variants : List (String × Tls.Handshake.Config) := [
+        ("H26 (i1) client role with server certificate and key",
+         { base with serverCertFile := some serverCert, serverKeyFile := some serverKey }),
+        ("H26 (i2) client role with server certificate only",
+         { base with serverCertFile := some serverCert }),
+        ("H26 (i3) client role with server key only",
+         { base with serverKeyFile := some serverKey })]
+      for (what, cfg) in variants do
+        match ← Tls.Handshake.new cfg with
+        | .ok session => do
+            Tls.Handshake.free session
+            return .error s!"{what}: session creation succeeded, expected refused(setup, alert=none)"
+        | .error error =>
+            if error != .refused .setup none then
+              return .error s!"{what}: session creation refused {describeHandshakeError error}, expected refused(setup, alert=none)"
+      wireSend wire 'F' 0 ByteArray.empty
+      let (reports, _) ← collectReportsUntilW wire [] false 4096
+      let rx := reportAll reports "rx_msg"
+      if !rx.isEmpty then
+        return .error s!"H26 (i): refused client sessions produced peer handshake messages: {rx}"
+      for phase in [0, 1, 2, 3] do
+        match reportHexBytes reports s!"rx_bytes_{phase}" with
+        | .error message => return .error s!"H26 (i): {message}"
+        | .ok bytes =>
+            if !bytes.isEmpty then
+              return .error s!"H26 (i): refused client session produced phase-{phase} peer bytes {encodeHex bytes}"
+      let controlCfg := handshakeConfig "localhost" (some ca) #["h2"]
+      let control ← withHandshakeSession controlCfg fun session => do
+        match ← pumpHandshakeWire session wire 0 32 with
+        | .error message => return .error s!"H26 (i) detector control: {message}"
+        | .ok audit => do
+            match audit.error? with
+            | some error => return .error s!"H26 (i) detector control: unexpected refusal {describeHandshakeError error}"
+            | none => pure ()
+            if audit.stuck || audit.peerClosed || !audit.completed || !audit.peerComplete then
+              return .error "H26 (i) detector control: the positive client handshake did not complete on both sides"
+            let controlRx ← match reportMessageLog audit.reports "rx_msg" with
+              | .error message => return .error s!"H26 (i) detector control: {message}"
+              | .ok messages => pure messages
+            if !(controlRx.any (fun (_, msgType, _) => msgType == 1)) then
+              return .error s!"H26 (i) detector control: the fixture server observed no ClientHello: {repr controlRx}"
+            let phase0 ← match reportHexBytes audit.reports "rx_bytes_0" with
+              | .error message => return .error s!"H26 (i) detector control: {message}"
+              | .ok bytes => pure bytes
+            if phase0.isEmpty then
+              return .error "H26 (i) detector control: the fixture server observed no phase-0 client bytes"
+            pure (.ok ())
+      match control with
+      | .error message => return .error message
+      | .ok () => pure (.ok ())
+  match ← clientRefusals with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let checkPositive (host : String) (what : String) : IO (Except String Unit) := do
+    let cfg := serverHandshakeConfig host (some ca) (some serverCert) (some serverKey) #["h2"]
+    match ← runServerAudit cfg options.peerPort what 0 with
+    | .error message => return .error s!"{what}: {message}"
+    | .ok audit =>
+        match checkServerAuditCompleted what audit with
+        | .error message => return .error message
+        | .ok complete => do
+            if complete.alpn != "h2" then
+              return .error s!"{what}: complete.alpn was {complete.alpn}, expected h2"
+            match checkServerCertVerified what audit.reports with
+            | .error message => return .error message
+            | .ok () => pure ()
+            if reportFirst audit.reports "client_cert_sent" != some "1" then
+              return .error s!"{what}: the fixture client sent no client certificate"
+            if reportFirst audit.reports "complete" != some "1" then
+              return .error s!"{what}: the fixture client did not complete"
+            pure (.ok ())
+  match ← checkPositive "ignored.example" "H26 (g) server role ignores nonempty host" with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  match ← checkPositive "" "H26 (h) control with empty host" with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let checkPostHandshakeAuth (flag : Bool) (what : String) :
+      IO (Except String Tls.Handshake.Complete) := do
+    let baseCfg := serverHandshakeConfig "" (some ca) (some serverCert) (some serverKey) #["h2"]
+    let cfg := { baseCfg with tls := { baseCfg.tls with postHandshakeAuth := flag } }
+    withWireResult options.peerPort what fun wire =>
+      withHandshakeSession cfg fun session => do
+        match ← pumpHandshakeWire session wire 0 32 with
+        | .error message => return .error s!"{what}: {message}"
+        | .ok audit =>
+            match checkServerAuditCompleted what audit with
+            | .error message => return .error message
+            | .ok complete => do
+                if complete.alpn != "h2" then
+                  return .error s!"{what}: complete.alpn was {complete.alpn}, expected h2"
+                let handshakeMessages ← match parseOutputsByPhase (outputChunks audit.events) with
+                  | .error message => return .error s!"{what}: server output did not parse: {message}"
+                  | .ok messages => pure messages
+                if !(handshakeMessages.any (fun (phase, msgType, _) =>
+                    phase == .handshake && msgType == 13)) then
+                  return .error s!"{what}: server handshake output carried no handshake-phase CertificateRequest (type 13)"
+                if handshakeMessages.any (fun (phase, msgType, _) =>
+                    phase != .handshake && msgType == 13) then
+                  return .error s!"{what}: server handshake output carried a non-handshake-phase CertificateRequest (type 13)"
+                let peerMessages ← match reportMessageLog audit.reports "rx_msg" with
+                  | .error message => return .error s!"{what}: {message}"
+                  | .ok messages => pure messages
+                if !(peerMessages.any (fun (phase, msgType, _) =>
+                    phase == phaseNum .handshake && msgType == 13)) then
+                  return .error s!"{what}: the fixture client observed no handshake-phase CertificateRequest (type 13)"
+                if peerMessages.any (fun (phase, msgType, _) =>
+                    phase != phaseNum .handshake && msgType == 13) then
+                  return .error s!"{what}: the fixture client observed a non-handshake-phase CertificateRequest (type 13)"
+                let countType13 (messages : List (Nat × Nat × Nat)) : Nat :=
+                  messages.foldl (fun count (_, msgType, _) =>
+                    if msgType == 13 then count + 1 else count) 0
+                match ← Tls.Handshake.drive session with
+                | .error error =>
+                    return .error s!"{what}: post-completion drive refused {describeHandshakeError error}"
+                | .ok () =>
+                    let more ← Tls.Handshake.drain session
+                    if !(completeEvents more).isEmpty then
+                      return .error s!"{what}: a second Complete event appeared after completion"
+                    let moreChunks := outputChunks more
+                    if !moreChunks.isEmpty then
+                      match parseOutputsByPhase moreChunks with
+                      | .error message => return .error s!"{what}: post-completion server output did not parse: {message}"
+                      | .ok messages =>
+                          if messages.any (fun (_, msgType, _) => msgType == 13) then
+                            return .error s!"{what}: post-completion server output carried a CertificateRequest (type 13)"
+                          for (phase, bytes) in moreChunks do
+                            wireSend wire 'M' (handshakePhaseTag phase) bytes
+                    wireSend wire 'F' 0 ByteArray.empty
+                    let (postReports, _) ← collectReportsUntilW wire [] false 4096
+                    let postMessages ← match reportMessageLog postReports "rx_msg" with
+                      | .error message => return .error s!"{what}: {message}"
+                      | .ok messages => pure messages
+                    if countType13 postMessages != countType13 peerMessages then
+                      return .error s!"{what}: the fixture client observed a post-completion CertificateRequest (type 13)"
+                    pure (.ok complete)
+  let trueComplete ← match ← checkPostHandshakeAuth true "H26 (j) server postHandshakeAuth=true" with
+    | .error message => return .fail message
+    | .ok complete => pure complete
+  match ← checkPostHandshakeAuth false "H26 (j) server postHandshakeAuth=false control" with
+  | .error message => return .fail message
+  | .ok falseComplete =>
+      if trueComplete != falseComplete then
+        return .fail "H26 (j): postHandshakeAuth true and false completions differed"
+      return .pass
+
+private def caseH27 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (serverCert, serverKey) ← match requireServerPaths options with
+    | .ok paths => pure paths
+    | .error message => return .fail message
+  let cfg := serverHandshakeConfig "" (some ca) (some serverCert) (some serverKey)
+    #["h2"] #[.aes128GcmSha256, .chacha20Poly1305Sha256] "server-ext-payload".toUTF8
+  let type4Control : ByteArray := ByteArray.mk #[
+    0x04, 0x00, 0x00, 0x0f,
+    0x00, 0x00, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x02,
+    0x00,
+    0x00, 0x02, 0x18, 0xaa,
+    0x00, 0x00]
+  match parseOutputsByPhase [(Tls.Handshake.Phase.application, type4Control)] with
+  | .error message => return .fail s!"H27: driver output parser rejected the type-4 control: {message}"
+  | .ok messages =>
+      if messages != [(Tls.Handshake.Phase.application, 4, 15)] then
+        return .fail s!"H27: driver output parser reported {repr messages} for the type-4 control, expected [(application, 4, 15)]"
+  let result ← withWireResult options.peerPort "H27 fixture client" fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error s!"H27: {message}"
+      | .ok audit => do
+          match checkServerAuditCompleted "H27" audit with
+          | .error message => return .error message
+          | .ok _ => pure ()
+          if reportFirst audit.reports "control_parser_type4" != some "1" then
+            return .error s!"H27: fixture client parser control reported control_parser_type4={(reportFirst audit.reports "control_parser_type4").getD "missing"}, expected 1"
+          if reportFirst audit.reports "control_parser_type4_phase" != some "3" then
+            return .error "H27: fixture client parser control reported the type-4 message at the wrong phase"
+          if reportFirst audit.reports "control_parser_type4_length" != some "15" then
+            return .error "H27: fixture client parser control reported the wrong type-4 message length"
+          let serverMessages ← match parseOutputsByPhase (outputChunks audit.events) with
+            | .error message => return .error s!"H27: server output did not parse: {message}"
+            | .ok messages => pure messages
+          if serverMessages.any (fun (_, msgType, _) => msgType == 4) then
+            return .error "H27: the server output carried a NewSessionTicket message (type 4)"
+          for expectedType in [2, 8, 11, 15, 20] do
+            if !(serverMessages.any (fun (_, msgType, _) => msgType == expectedType)) then
+              return .error s!"H27: the server output carried no message of type {expectedType} (affirmative parser control)"
+          let peerMessages ← match reportMessageLog audit.reports "rx_msg" with
+            | .error message => return .error s!"H27: {message}"
+            | .ok messages => pure messages
+          if peerMessages.any (fun (_, msgType, _) => msgType == 4) then
+            return .error "H27: the fixture client observed a NewSessionTicket message (type 4)"
+          for expectedType in [2, 8, 11, 15, 20] do
+            if !(peerMessages.any (fun (_, msgType, _) => msgType == expectedType)) then
+              return .error s!"H27: the fixture client observed no server message of type {expectedType}"
+          if reportFirst audit.reports "rx_frame_ok" != some "1" then
+            return .error "H27: the fixture client's stream parser did not consume the server stream cleanly"
+          if reportFirst audit.reports "complete" != some "1" then
+            return .error "H27: the fixture client did not report completion"
+          match ← Tls.Handshake.drive session with
+          | .error error => return .error s!"H27: post-completion drive refused {describeHandshakeError error}"
+          | .ok () =>
+              let more ← Tls.Handshake.drain session
+              if !(completeEvents more).isEmpty then
+                return .error "H27: a second Complete event appeared after completion"
+              let moreChunks := outputChunks more
+              if !moreChunks.isEmpty then
+                match parseOutputsByPhase moreChunks with
+                | .error message => return .error s!"H27: post-completion output did not parse: {message}"
+                | .ok messages =>
+                    if messages.any (fun (_, msgType, _) => msgType == 4) then
+                      return .error "H27: post-completion server output carried a NewSessionTicket message (type 4)"
+                for event in more do
+                  match event with
+                  | .output phase bytes => wireSend wire 'M' (handshakePhaseTag phase) bytes
+                  | _ => pure ()
+              wireSend wire 'F' 0 ByteArray.empty
+              let (postReports, _) ← collectReportsUntilW wire [] false 4096
+              let postPeer ← match reportMessageLog postReports "rx_msg" with
+                | .error message => return .error s!"H27: {message}"
+                | .ok messages => pure messages
+              if postPeer.any (fun (_, msgType, _) => msgType == 4) then
+                return .error "H27: the fixture client observed a post-completion NewSessionTicket message (type 4)"
+              if !(postPeer.any (fun (_, msgType, _) => msgType == 2)) then
+                return .error "H27: the post-completion fixture turn observed no server handshake message (affirmative control)"
+              if reportFirst postReports "rx_frame_ok" != some "1" then
+                return .error "H27: the fixture client's post-completion parser did not consume the stream cleanly"
+              pure (.ok ())
+  finishResult result
+
+private def caseH28 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (serverCert, serverKey) ← match requireServerPaths options with
+    | .ok paths => pure paths
+    | .error message => return .fail message
+  let cfg := serverHandshakeConfig "" (some ca) (some serverCert) (some serverKey)
+    #["h2"] #[.aes128GcmSha256, .chacha20Poly1305Sha256] "server-ext-payload".toUTF8
+  let whole : ByteArray → List ByteArray := fun bytes => [bytes]
+  let insideHeader : ByteArray → List ByteArray := fun bytes => splitAtCut bytes 2
+  let headerBody : ByteArray → List ByteArray := fun bytes => splitAtCut bytes 4
+  let splits : List (String × String × (ByteArray → List ByteArray)) := [
+    ("whole", "keyupdate", whole),
+    ("bytewise", "keyupdate", bytewisePieces),
+    ("inside-header", "keyupdate", insideHeader),
+    ("header-body", "keyupdate", headerBody),
+    ("concatenated", "ticket+keyupdate", whole)]
+  for (splitName, injection, pieces) in splits do
+    match ← keyUpdateAttempt cfg options.peerPort s!"H28 {splitName}" splitName injection pieces with
+    | .error message => return .fail message
+    | .ok () => pure ()
+  let controls : List (String × (ByteArray → List ByteArray)) := [
+    ("whole", whole),
+    ("bytewise", bytewisePieces),
+    ("inside-header", insideHeader),
+    ("header-body", headerBody)]
+  for (splitName, pieces) in controls do
+    match ← nonKeyUpdateControlAttemptServer cfg options.peerPort s!"H28 control {splitName}" splitName pieces with
+    | .error message => return .fail message
+    | .ok () => pure ()
+  return .pass
+
+private def caseH29 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let (serverCert, serverKey) ← match requireServerPaths options with
+    | .ok paths => pure paths
+    | .error message => return .fail message
+  let serverBadCert ← match requireValue options.serverBadCert "--server-bad-cert <path>" with
+    | .ok value => pure value
+    | .error message => return .fail message
+  let cfg := serverHandshakeConfig "" (some ca) (some serverCert) (some serverKey)
+    #["h2"] #[.aes128GcmSha256, .chacha20Poly1305Sha256] "server-ext-payload".toUTF8
+  let abortResult ← withWireResult options.peerPort "H29 abort peer" fun wire =>
+      withHandshakeSession cfg fun session => do
+        wireSend wire 'F' 0 ByteArray.empty
+        match ← feedPeerTurnIntoSession session wire false 4096 with
+        | .error message => return .error s!"H29 abort path: {message}"
+        | .ok sawMessage =>
+            if !sawMessage then
+              return .error "H29 abort path: the fixture client sent no handshake message"
+            match ← Tls.Handshake.drive session with
+            | .error error => return .error s!"H29 abort path: initial drive refused {describeHandshakeError error}"
+            | .ok () =>
+                Tls.Handshake.abort session
+                let afterAbort ← Tls.Handshake.drain session
+                if !afterAbort.isEmpty then
+                  return .error s!"H29 abort path: drain after abort returned {afterAbort.size} event(s)"
+                Tls.Handshake.abort session
+                let feedAction : IO Unit := do
+                  let _ ← Tls.Handshake.feed session .plaintext (ByteArray.mk #[0x01, 0, 0, 0])
+                  pure ()
+                match ← captureIOError feedAction with
+                | none => return .error "H29 abort path: feed after abort did not fail"
+                | some message =>
+                    if !containsSubstring message "Tls.Handshake.feed" || !containsSubstring message "aborted" then
+                      return .error s!"H29 abort path: feed after abort failed with '{message}'"
+                    let driveAction : IO Unit := do
+                      let _ ← Tls.Handshake.drive session
+                      pure ()
+                    match ← captureIOError driveAction with
+                    | none => return .error "H29 abort path: drive after abort did not fail"
+                    | some driveMessage =>
+                        if !containsSubstring driveMessage "Tls.Handshake.drive" || !containsSubstring driveMessage "aborted" then
+                          return .error s!"H29 abort path: drive after abort failed with '{driveMessage}'"
+                        Tls.Handshake.free session
+                        Tls.Handshake.free session
+                        match ← captureIOError (Tls.Handshake.drain session) with
+                        | none => return .error "H29 abort path: drain after free did not fail"
+                        | some drainMessage =>
+                            if !containsSubstring drainMessage "Tls.Handshake.drain" || !containsSubstring drainMessage "freed" then
+                              return .error s!"H29 abort path: drain after free failed with '{drainMessage}'"
+                            pure (.ok ())
+  match abortResult with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let controlResult ← withWireResult options.peerPort2 "H29 control peer" fun wire =>
+      withHandshakeSession cfg fun session => do
+        wireSend wire 'F' 0 ByteArray.empty
+        match ← feedPeerTurnIntoSession session wire false 4096 with
+        | .error message => return .error s!"H29 control path: {message}"
+        | .ok sawMessage =>
+            if !sawMessage then
+              return .error "H29 control path: the fixture client sent no handshake message"
+            match ← Tls.Handshake.drive session with
+            | .error error => return .error s!"H29 control path: initial drive refused {describeHandshakeError error}"
+            | .ok () =>
+                let events ← Tls.Handshake.drain session
+                let outputs := outputChunks events
+                if outputs.isEmpty then
+                  return .error "H29 control path: no server output was queued by the drive"
+                match parseOutputsByPhase outputs with
+                | .error message => return .error s!"H29 control path: queued output did not parse: {message}"
+                | .ok messages =>
+                    if messages.isEmpty then
+                      return .error "H29 control path: queued output carried no complete TLSHandshake message"
+                    let plaintext := concatByPhase outputs .plaintext
+                    if plaintext.isEmpty || plaintext.get! 0 != 2 then
+                      return .error "H29 control path: queued plaintext output was not a ServerHello"
+                    pure (.ok ())
+  match controlResult with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let badNewCfg := serverHandshakeConfig "" (some ca) (some serverBadCert) (some serverKey) #["h2"]
+  match ← expectNewExact badNewCfg "H29 creation refusal path" (.serverCertificate) with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let setupCfg := serverHandshakeConfig "" (some ca) none (some serverKey) #["h2"]
+  match ← expectNewExact setupCfg "H29 setup refusal path" (.refused .setup none) with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  match ← runServerAudit cfg options.peerPort "H29 completed path" 0 with
+  | .error message => return .fail message
+  | .ok audit =>
+      match checkServerAuditCompleted "H29 completed path" audit with
+      | .error message => return .fail message
+      | .ok _ => return .pass
+
+private def caseH30 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let fixtureBytes ← match requireFixtureExt options with
+    | .ok bytes => pure bytes
+    | .error message => return .fail message
+  if fixtureBytes.isEmpty then
+    return .fail "H30 needs a nonempty --fixture-ext payload"
+  let clientExt : ByteArray := "client-ext-payload".toUTF8
+  let cfg := handshakeConfig "localhost" (some ca) #["h2"] none none
+    #[.aes128GcmSha256, .chacha20Poly1305Sha256] clientExt
+  let absent ← withWireResult options.peerPort "H30 constructed peer (no extension 0x39)" fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error s!"H30: {message}"
+      | .ok audit => do
+          let requireReport (key : String) (expected : String) : Except String Unit := do
+            match reportFirst audit.reports key with
+            | some value =>
+                if value != expected then
+                  throw s!"H30: fixture reported {key}={value}, expected {expected}"
+            | none => throw s!"H30: fixture report has no {key}"
+          for (key, expected) in [
+            ("unmodified_server_ext_0x39_present", "1"),
+            ("server_ext_0x39_absent", "1"),
+            ("cv_recomputed", "1"),
+            ("finished_recomputed", "1"),
+            ("cv_signature_valid", "1"),
+            ("finished_mac_valid", "1"),
+            ("sent_ee_ext_0x39_present", "0"),
+            ("sent_ee_ext_alpn_present", "1")] do
+            match requireReport key expected with
+            | .error message => return .error message
+            | .ok () => pure ()
+          match reportFirst audit.reports "sent_ee_ext_types" with
+          | none => return .error "H30: fixture report has no sent_ee_ext_types"
+          | some text =>
+              let kinds := text.splitOn ","
+              if !kinds.contains "0010" then
+                return .error s!"H30: the sent EncryptedExtensions extension list {text} did not include ALPN (0x0010)"
+              if kinds.contains "0039" then
+                return .error s!"H30: the sent EncryptedExtensions extension list {text} still included extension 0x0039"
+          match audit.error? with
+          | some error => return .error s!"H30: unexpected refusal {describeHandshakeError error}"
+          | none => pure ()
+          if audit.stuck then
+            return .error s!"H30: {audit.stuckReason}"
+          if audit.peerClosed then
+            return .error "H30: the peer closed the connection before the handshake completed"
+          if !audit.completed then
+            return .error s!"H30: the client never reported completion (peerFailed={audit.peerFailed})"
+          match checkSingleComplete audit.events with
+          | .error message => return .error s!"H30: {message}"
+          | .ok complete =>
+              match complete.extensionPayload with
+              | some payload =>
+                  return .error s!"H30: complete.extensionPayload was some {encodeHex payload}, expected none"
+              | none => pure ()
+              if complete.alpn != "h2" then
+                return .error s!"H30: complete.alpn was {complete.alpn}, expected h2"
+              match suiteFromReport audit.reports with
+              | .error message => return .error s!"H30: {message}"
+              | .ok fixtureSuite =>
+                  if complete.suite != fixtureSuite then
+                    return .error s!"H30: complete.suite was {repr complete.suite}, the fixture negotiated {repr fixtureSuite}"
+          pure (.ok ())
+  match absent with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let present ← withWireResult options.peerPort2 "H30 present nonempty peer" fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error s!"H30 present control: {message}"
+      | .ok audit => do
+          match audit.error? with
+          | some error => return .error s!"H30 present control: unexpected refusal {describeHandshakeError error}"
+          | none => pure ()
+          if audit.stuck then
+            return .error s!"H30 present control: {audit.stuckReason}"
+          if audit.peerClosed then
+            return .error "H30 present control: the peer closed the connection before completion"
+          if !audit.completed || !audit.peerComplete then
+            return .error "H30 present control: the handshake did not complete on both sides"
+          if reportFirst audit.reports "tx_ext_39_present" != some "1" then
+            return .error "H30 present control: the fixture did not send extension 0x39"
+          match reportNat audit.reports "tx_ext_39_len" with
+          | .error message => return .error s!"H30 present control: {message}"
+          | .ok length =>
+              if length != fixtureBytes.size then
+                return .error s!"H30 present control: the fixture sent extension 0x39 of {length} byte(s), expected {fixtureBytes.size}"
+          match checkSingleComplete audit.events with
+          | .error message => return .error s!"H30 present control: {message}"
+          | .ok complete =>
+              match complete.extensionPayload with
+              | none => return .error "H30 present control: complete.extensionPayload was none, expected the fixture payload"
+              | some payload =>
+                  if !byteArrayEq payload fixtureBytes then
+                    return .error s!"H30 present control: complete.extensionPayload {encodeHex payload} did not equal the fixture payload {encodeHex fixtureBytes}"
+          pure (.ok ())
+  match present with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let presentEmpty ← withWireResult options.peerPort3 "H30 present-empty peer" fun wire =>
+    withHandshakeSession cfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error s!"H30 present-empty control: {message}"
+      | .ok audit => do
+          match audit.error? with
+          | some error => return .error s!"H30 present-empty control: unexpected refusal {describeHandshakeError error}"
+          | none => pure ()
+          if audit.stuck then
+            return .error s!"H30 present-empty control: {audit.stuckReason}"
+          if audit.peerClosed then
+            return .error "H30 present-empty control: the peer closed the connection before completion"
+          if !audit.completed || !audit.peerComplete then
+            return .error "H30 present-empty control: the handshake did not complete on both sides"
+          if reportFirst audit.reports "tx_ext_39_present" != some "1" then
+            return .error "H30 present-empty control: the fixture did not send a present extension 0x39"
+          match reportNat audit.reports "tx_ext_39_len" with
+          | .error message => return .error s!"H30 present-empty control: {message}"
+          | .ok length =>
+              if length != 0 then
+                return .error s!"H30 present-empty control: the fixture sent extension 0x39 of {length} byte(s), expected 0"
+          match checkSingleComplete audit.events with
+          | .error message => return .error s!"H30 present-empty control: {message}"
+          | .ok complete =>
+              match complete.extensionPayload with
+              | none => return .error "H30 present-empty control: complete.extensionPayload was none, expected some empty bytes"
+              | some payload =>
+                  if !payload.isEmpty then
+                    return .error s!"H30 present-empty control: complete.extensionPayload carried {payload.size} byte(s), expected empty"
+          pure (.ok ())
+  match presentEmpty with
+  | .error message => return .fail message
+  | .ok () => return .pass
+
+private def caseH31 (options : Options) : IO CaseResult := do
+  let ca ← match requireCa options with
+    | .ok ca => pure ca
+    | .error message => return .fail message
+  let ipMismatchAlert ← match requireAlertOption options.hostnameAlert "--hostname-alert <code>" with
+    | .ok code => pure code
+    | .error message => return .fail message
+  let positiveCfg := handshakeConfig "127.0.0.1" (some ca) #["h2"]
+  let positive ← withWireResult options.peerPort "H31 positive (127.0.0.1)" fun wire =>
+    withHandshakeSession positiveCfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error s!"H31 positive: {message}"
+      | .ok audit => do
+          match audit.error? with
+          | some error => return .error s!"H31 positive: unexpected refusal {describeHandshakeError error}"
+          | none => pure ()
+          if audit.stuck then
+            return .error s!"H31 positive: {audit.stuckReason}"
+          if audit.peerClosed then
+            return .error "H31 positive: the peer closed the connection before completion"
+          if !audit.completed || !audit.peerComplete then
+            return .error "H31 positive: the handshake did not complete on both sides"
+          if reportFirst audit.reports "serving_cert_ip_san" != some "1" then
+            return .error "H31 positive: the fixture did not report its served certificate with SAN IP:127.0.0.1"
+          if reportFirst audit.reports "ch_parsed" != some "1" || reportFirst audit.reports "ch_parse_ok" != some "1" then
+            return .error "H31 positive: the fixture did not parse the ClientHello"
+          if reportFirst audit.reports "ch_ext_39_present" != some "1" then
+            return .error "H31 positive: the fixture observed no client extension 0x39, so its extension parser did not run"
+          if reportFirst audit.reports "ch_sni_present" != some "0" then
+            return .error s!"H31 positive: the fixture reported ch_sni_present={(reportFirst audit.reports "ch_sni_present").getD "missing"}, expected 0 for an IP-literal host"
+          match checkSingleComplete audit.events with
+          | .error message => return .error s!"H31 positive: {message}"
+          | .ok complete => do
+              if complete.alpn != "h2" then
+                return .error s!"H31 positive: complete.alpn was {complete.alpn}, expected h2"
+              match suiteFromReport audit.reports with
+              | .error message => return .error s!"H31 positive: {message}"
+              | .ok fixtureSuite =>
+                  if complete.suite != fixtureSuite then
+                    return .error s!"H31 positive: complete.suite was {repr complete.suite}, the fixture negotiated {repr fixtureSuite}"
+          pure (.ok ())
+  match positive with
+  | .error message => return .fail message
+  | .ok () => pure ()
+  let mismatchCfg := handshakeConfig "127.0.0.2" (some ca) #["h2"]
+  let mismatch ← withWireResult options.peerPort "H31 mismatch (127.0.0.2)" fun wire =>
+    withHandshakeSession mismatchCfg fun session => do
+      match ← pumpHandshakeWire session wire 0 32 with
+      | .error message => return .error s!"H31 mismatch: {message}"
+      | .ok audit => do
+          match checkRefusalAudit "H31 mismatch" audit .hostnameMismatch (some ipMismatchAlert) "reference IP mismatch alert" with
+          | .error message => return .error message
+          | .ok () => pure ()
+          if reportFirst audit.reports "ch_sni_present" != some "0" then
+            return .error s!"H31 mismatch: the fixture reported ch_sni_present={(reportFirst audit.reports "ch_sni_present").getD "missing"}, expected 0 for an IP-literal host"
+          let driveAction : IO Unit := do
+            let _ ← Tls.Handshake.drive session
+            pure ()
+          match ← captureIOError driveAction with
+          | none => return .error "H31 mismatch: drive after the refusal did not fail"
+          | some message =>
+              if !containsSubstring message "Tls.Handshake.drive" || !containsSubstring message "terminal error" then
+                return .error s!"H31 mismatch: drive after the refusal failed with '{message}'"
+          pure (.ok ())
+  match mismatch with
+  | .error message => return .fail message
+  | .ok () => return .pass
+
 private def runCase (options : Options) : IO CaseResult := do
   if options.caseName == "C1" then
     caseVerified options fixtureHost
@@ -2580,6 +5932,64 @@ private def runCase (options : Options) : IO CaseResult := do
     caseS15NoStore options (pathsExist := true)
   else if options.caseName == "S16-fallback" then
     caseS16Fallback options
+  else if options.caseName == "H1" then
+    caseH1 options
+  else if options.caseName == "H2" then
+    caseH2 options
+  else if options.caseName == "H3" then
+    caseH3 options
+  else if options.caseName == "H4" then
+    caseH4 options
+  else if options.caseName == "H5" then
+    caseH5 options
+  else if options.caseName == "H6" then
+    caseH6 options
+  else if options.caseName == "H7" then
+    caseH7 options
+  else if options.caseName == "H8" then
+    caseH8 options
+  else if options.caseName == "H10" then
+    caseH10 options
+  else if options.caseName == "H11" then
+    caseH11 options
+  else if options.caseName == "H12" then
+    caseH12 options
+  else if options.caseName == "H13" then
+    caseH13 options
+  else if options.caseName == "H14" then
+    caseH14 options
+  else if options.caseName == "H15" then
+    caseH15 options
+  else if options.caseName == "H16" then
+    caseH16 options
+  else if options.caseName == "H18" then
+    caseH18 options
+  else if options.caseName == "H19" then
+    caseH19 options
+  else if options.caseName == "H20" then
+    caseH20 options
+  else if options.caseName == "H21" then
+    caseH21 options
+  else if options.caseName == "H22" then
+    caseH22 options
+  else if options.caseName == "H23" then
+    caseH23 options
+  else if options.caseName == "H24" then
+    caseH24 options
+  else if options.caseName == "H25" then
+    caseH25 options
+  else if options.caseName == "H26" then
+    caseH26 options
+  else if options.caseName == "H27" then
+    caseH27 options
+  else if options.caseName == "H28" then
+    caseH28 options
+  else if options.caseName == "H29" then
+    caseH29 options
+  else if options.caseName == "H30" then
+    caseH30 options
+  else if options.caseName == "H31" then
+    caseH31 options
   else
     return .fail s!"unknown case {options.caseName}"
 
