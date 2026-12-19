@@ -5,23 +5,27 @@
 - Run every command that needs the toolchain through the flake, never an activated shell:
   `nix develop "path:$PWD" -c lake build`, `nix develop "path:$PWD" -c lake exe <name>`, and
   `nix develop "path:$PWD" -c bash <scenario command>`. The shell provides the official Lean release that
-  `lean-toolchain` names (4.35.0), `cc`, and OpenSSL's headers and libraries. Where the flake
+  `lean-toolchain` names (4.35.0), `cc`, and OpenSSL's headers and libraries. OpenSSL 3.5.0 or
+  later is required; `c/openssl.c` refuses to compile against an older OpenSSL. Where the flake
   cannot be built, run the same commands with the toolchain `lean-toolchain` names and say which
   of the two ran.
 - `nix develop "path:$PWD" -c lake build` builds the `Tls` library, which is the default target. The library
-  target is the root module `Tls` plus the modules it imports (`Tls.Config`, `Tls.Session`) and the
-  explicitly listed `Tls.Policy`; `Tls/Test/Main.lean` and everything under `tests/` are outside
+  target is the root module `Tls` plus the modules it imports (`Tls.Config`, `Tls.Session`, `Tls.Handshake`)
+  and the explicitly listed `Tls.Policy`; `Tls/Test/Main.lean` and everything under `tests/` are outside
   that target. An executable is built on demand, by name (`nix develop "path:$PWD" -c lake build tls-contract`
   or `nix develop "path:$PWD" -c lake exe tls-contract`), and its module is compiled only then.
 - `lake build` is compilation evidence: the package loads and its Lean modules elaborate. It is
   not evidence that a session, a handshake, or a peer exchange behaves as claimed, and it
-  exercises no OpenSSL call.
+  exercises no OpenSSL call. The scenario shell scripts below require the `tls-contract` executable
+  at `.lake/build/bin/tls-contract`; build it first with
+  `nix develop "path:$PWD" -c lake build tls-contract` (or let `lake exe tls-contract` build and run it).
 - The commands that produce the evidence are:
   - `nix develop "path:$PWD" -c lake exe tls-contract` — S1. A bare invocation runs `tests/suite/run.sh` and
     exits with its status.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh` — S1, the full suite from the shell. It runs C5, S6,
-    S7, S9, S10, S11, S12, S13, S14, S15, and S16 directly and then the unchanged bridge driver as its own
-    group. S16-fallback runs on Linux and Darwin; on any other host the full suite prints that it is not run.
+    S7, S9, S10, S11, S12, S13, S14, S15, and S16 directly and then the unchanged bridge driver and the
+    handshake runner as their own groups. S16-fallback runs on Linux and Darwin; on any other host the full
+    suite prints that it is not run.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S9-session` — S9 only: sets up the loopback
     echo peer and runs the single public-session case. An unknown filtered case name exits 2.
   - `nix develop "path:$PWD" -c bash tests/suite/run.sh --case S10-close` — S10-close only: sets up the
@@ -92,6 +96,16 @@
     the shim with `LD_PRELOAD`, while Darwin injects it with `DYLD_INSERT_LIBRARIES` and interposes `fopen`
     through `__DATA,__interpose`, binding the plain `_fopen` symbol OpenSSL imports and calling the displaced
     implementation directly.
+  - `nix develop "path:$PWD" -c bash tests/handshake/run.sh` — H1–H8, H10–H16, and H18–H31: the record-free
+    TLS 1.3 handshake conformance cases. The runner generates fresh credentials, compiles the independent
+    OpenSSL QUIC-TLS peer fixture `fixtures/handshake/peer.c`, and runs one invocation per case over loopback.
+  - `nix develop "path:$PWD" -c bash tests/handshake/run.sh --case H16` — one named handshake case with its
+    peers. `--case` accepts only a shipped H ID; an unknown name exits 2.
+  - `nix develop "path:$PWD" -c bash tests/handshake/run.sh --case H16 --valgrind` — H16 under memcheck: its
+    abort, idempotent-release, and post-release paths must report zero definite and indirect leaks.
+  - `nix develop "path:$PWD" -c bash tests/handshake/run.sh --case H29 --valgrind` — H29 under memcheck: its
+    server abort, idempotent-release, and post-release paths must report zero definite and indirect leaks.
+  - `nix develop "path:$PWD" -c bash tests/handshake/run.sh --valgrind` — every handshake case under memcheck.
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh` — C1–C8, the bridge contracts and their same-run
     positive controls.
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh --valgrind` — the bridge run under memcheck plus the
@@ -194,6 +208,89 @@
 - `P1` — the policy transition control: every event sequence up to length four, terminal
   absorption, and the close-start and transport-end detector controls. The kernel-checked
   invariants admit only the axioms listed under Behavior.
+- `H1` — client handshake completes against an independent OpenSSL QUIC-TLS peer with verified
+  certificate and negotiated ALPN; exactly one `Event.complete` carries `alpn = "h2"`, the negotiated
+  cipher suite, and `some` peer extension-0x39 payload, and no completion appears before authentication.
+- `H2` — client outbound `Event.output` chunks are phase-tagged TLS handshake message bytes with no TLS
+  record framing, nondecreasing TLS phases, exact declared-length consumption, and agreement with the
+  peer's parsed message stream.
+- `H3` — client whole-message and byte-split feeds produce equal completion fields and matching secret
+  structure; each run's secrets match its own peer keylog, outbound per-phase bytes match the peer's
+  received bytes, and `feed(.early, ...)` or a wrong-phase feed is refused `.handshake none` without
+  ending the session.
+- `H4` — client per-direction handshake and application secrets carry the negotiated suite and match the
+  independent peer keylog byte-for-byte for SHA-256 and SHA-384 suites, with no unnegotiated-suite secret.
+- `H5` — the default client cipher-suite offer is exactly
+  `[TLS_AES_128_GCM_SHA256, TLS_CHACHA20_POLY1305_SHA256]` in order, and `Complete.suite` plus every
+  `Secret.suite` equal the fixture's negotiated suite.
+- `H6` — explicit client `cipherSuites` controls the wire offer and negotiated suite; a peer with no
+  mutually offered suite yields no completion and no client output beyond the initial ClientHello;
+  empty `cipherSuites` is refused `.setup` before any peer byte.
+- `H7` — nonempty client `extensionPayload` reaches the peer byte-identically in ClientHello extension
+  0x39, and the peer payload appears only on the authenticated `Event.complete` with the exact sent bytes.
+- `H8` — default empty client `extensionPayload` is sent as a present zero-length extension 0x39, and a
+  peer present-but-empty extension yields `complete.extensionPayload = some #[]`, distinct from absent.
+- `H10` — a client with empty `tls.alpn` is refused `.refused .setup none` before any output; the
+  control offering `h2` drains a ClientHello whose ALPN extension offers `h2`.
+- `H11` — a peer that selects no ALPN protocol yields `.refused .handshake` with no completion and a
+  terminal session; the control selecting `h2` completes.
+- `H12` — client verification refusals are typed (`.untrustedCa`, `.hostnameMismatch`, and `.protocolVersion`
+  for a TLS 1.2 peer), expose the last outbound alert code matching an independent reference client, queue
+  no completion, and exclude alert bytes from drained output.
+- `H13` — client identity pair setup/load refusals are typed (`.setup`, `.clientCertificate`, `.clientKey`,
+  `.clientKeyCheck`) before any peer byte; a configured pair completes and the strict peer verifies the
+  configured subject.
+- `H14` — client NewSessionTicket and resumption are suppressed: the ClientHello carries no session_ticket
+  (35) or pre_shared_key (41) extension, with same-run parser presence controls, and an injected
+  application-phase ticket produces no event or second completion while a KeyUpdate control yields
+  `Error.keyUpdate`.
+- `H15` — application-phase KeyUpdate fed to a client session yields the distinct terminal `.keyUpdate`
+  at every split, including header/body splits and concatenated messages; a non-KeyUpdate control with
+  byte 24 in its body is never `.keyUpdate`.
+- `H16` — client `abort` clears pending output (`drain` returns `#[]`), later `feed`/`drive` throw
+  operation-naming `IO.Error`, `free` is idempotent, `drain` after `free` fails, and valgrind reports no
+  definite or indirect leaks (`--case H16 --valgrind`).
+- `H18` — a client offering only `h2` refuses a peer selecting unoffered `http/1.1` as
+  `.refused .handshake` with no alert bytes in drained output; the control offering `http/1.1` completes.
+- `H19` — server handshake completes against an independent client with verified client certificate,
+  server ALPN preference (`h2` chosen from client offer `http/1.1,h2`), negotiated suite, and byte-exact
+  peer extension payload.
+- `H20` — server outbound `Event.output` chunks are phase-tagged handshake message bytes with no TLS
+  record framing and match the fixture client's parsed message stream.
+- `H21` — server whole-message and byte-split feeds produce equal completion fields; each run's secrets
+  match its own client keylog, per-phase outbound bytes match the client's received bytes, and
+  `feed(.early, ...)` or a wrong-phase feed is refused `.handshake none` without ending the session.
+- `H22` — server per-direction handshake and application secrets carry the negotiated suite and match the
+  independent client keylog byte-for-byte for SHA-256 and SHA-384 suites.
+- `H23` — server extension-0x39 payload exchange: empty local payload sends length zero and nonempty sends
+  exact bytes; client nonempty and present-empty payloads appear only on `Event.complete` as `some` exact
+  bytes and `some #[]`.
+- `H24` — server no-common-ALPN (client offers only `http/1.1`) is `.refused .handshake (some 120)` and
+  client offering no ALPN is `.refused .handshake none`, both terminal with no completion; empty server
+  `tls.alpn` is `.setup` before peer bytes; the control completes with `h2`.
+- `H25` — server client-certificate verification is fail-closed: missing client certificate is
+  `.peerCertificateRequired alert`, untrusted chain is `.refused .untrustedCa alert`, alert codes match an
+  independent reference server, no completion is emitted, alert bytes stay out of output, and the trusted
+  client control completes.
+- `H26` — server identity pair validation returns `.setup`, `.serverCertificate`, `.serverKey`, or
+  `.serverKeyCheck` before any handshake byte with zero peer bytes; client role refuses server credential
+  fields; server `tls.host` and `tls.postHandshakeAuth` are ignored with no post-completion CertificateRequest.
+- `H27` — server NewSessionTicket and resumption are suppressed: no type-4 message appears in server
+  output or events, same-run type-4 parser controls see the constructed ticket, expected server flight
+  messages are present, and no ticket event or second completion appears.
+- `H28` — application-phase KeyUpdate fed to a server session yields terminal `.keyUpdate` at every split,
+  with a non-KeyUpdate control proving no misclassification.
+- `H29` — server `abort` clears pending output, later protocol calls throw operation-naming `IO.Error`,
+  `free` is idempotent, `drain` after `free` fails, and valgrind reports no definite or indirect leaks
+  (`--case H29 --valgrind`).
+- `H30` — a client against a constructed cryptographically valid server flight omitting extension 0x39
+  completes with `complete.extensionPayload = none`; same-run present nonempty and present-empty controls
+  yield `some` exact bytes and `some #[]`.
+- `H31` — client IP-literal `tls.host = "127.0.0.1"` verifies an IP-SAN certificate and sends no SNI;
+  `127.0.0.2` is `.refused .hostnameMismatch alert` matching an independent reference client, with no
+  completion and a positive control.
+- `H9` and `H17` are not shipped scenario IDs; the client peer-absent extension-0x39 branch is covered by
+  `H30`.
 
 ## Behavior
 
@@ -211,11 +308,17 @@
   `Session.abandon`, the caller still calls `Session.free`, the sole and idempotent native release.
 - The library target's import closure contains no `LeanIn` and no `Std.Async`. The suite carrier
   `Tls/Test/Main.lean` is outside that target and imports `Std.Async.TCP` and `Std.Async.Timer`
-  only to move bytes to the peer; its peer exchange is behavioral evidence for the session's
-  protocol, not runtime-freedom evidence.
-- The suite generates its credentials under a temporary directory and runs the independent
-  OpenSSL peer fixture `fixtures/bridge/peer.c` on `127.0.0.1`. No private key is committed and no
-  public network service is used.
+  only to move bytes to the peer; its peer exchange is behavioral evidence for the sessions'
+  protocols, not runtime-freedom evidence.
+- The suite and bridge runner generate their credentials under a temporary directory and run the
+  independent OpenSSL peer fixture `fixtures/bridge/peer.c` on `127.0.0.1`. The handshake runner does
+  the same with `fixtures/handshake/peer.c`, a separate OpenSSL 3.5 QUIC-TLS process that exchanges
+  handshake message bytes over a test-only framed loopback transport and shares no code with the
+  Lean bridge. No private key is committed and no public network service is used.
+- `Tls.Handshake` drives TLS 1.3 over phase-tagged handshake message bytes with no TLS record layer,
+  memory BIO, socket, or application plaintext; its public surface has no QUIC-named API, and the
+  library target's import closure contains no `LeanIn` or `Std.Async`. The handshake bridge requires
+  OpenSSL 3.5.0 or later for `SSL_set_quic_tls_cbs`.
 - The kernel-checked `Tls.Policy` invariants depend only on the axioms `Classical.choice`,
   `Quot.sound`, and `propext`. No axiom outside that set is admitted without a stated reason;
   `tests/policy/Check.lean` currently rejects every other axiom, including `sorryAx`.
