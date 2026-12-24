@@ -2,10 +2,11 @@ import Lake
 open System Lake DSL
 
 /-!
-The `sc-tls` package: one OpenSSL session bridge and a runtime-free TLS session.
+The `sc-tls` package: one OpenSSL session bridge and runtime-free client, server, and handshake
+sessions.
 
-The session owns no socket and calls into no Lean code. The C bridge under `c/` drives an
-OpenSSL session over memory BIOs, and a consumer keeps its socket and feeds ciphertext in.
+The sessions own no socket and call into no Lean code. The C bridge under `c/` drives an OpenSSL
+session over memory BIOs, and a consumer keeps its socket and feeds ciphertext in.
 
 The `Tls` library is the only default target, and that is deliberate. Its modules arrive with later
 work, so a plain `lake build` must not need an executable's module or the bridge's C source: it
@@ -49,6 +50,14 @@ def opensslLinkArgs : Array String := #["-lssl", "-lcrypto"]
 module `Tls.Test.Main` arrives with the conformance work, so `lake build` does not build it. -/
 lean_exe «tls-contract» where
   root := `Tls.Test.Main
+  moreLinkObjs := #[openssl]
+  moreLinkArgs := opensslLinkArgs
+
+/-- The server conformance executable: it drives the public server session against an independent
+peer. Its root module `Tls.Test.ServerMain` arrives with the server conformance work, so `lake build`
+does not build it. -/
+lean_exe «tls-server-contract» where
+  root := `Tls.Test.ServerMain
   moreLinkObjs := #[openssl]
   moreLinkArgs := opensslLinkArgs
 
