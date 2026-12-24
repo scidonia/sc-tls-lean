@@ -2849,11 +2849,14 @@ static sctls_srv_error_info sctls_srv_cached_error(const sctls_srv_session *sess
 
 /*! ## Create one server context
 
-Validates the configuration shape and text first (empty or NUL server paths, empty or NUL CA path, a CA path
-supplied without client-certificate verification, invalid or empty ALPN entries, and an empty ALPN list under
-`require`), then loads the certificate, the private key and key/certificate match, the trust store only when
-client-certificate verification is required, the ALPN wire preference list, and finally the reference-counted
-wrapper. Every refusal releases everything allocated on the way out. */
+The native entry repeats the configuration shape and text checks first (empty or NUL server paths, empty or
+NUL CA path, a CA path supplied without client-certificate verification, invalid or empty ALPN entries, and an
+empty ALPN list under `require`), then allocates `SSL_CTX` and sets the TLS 1.3 version bounds, verify mode,
+and context options; a bounds failure is `.refused .setup none`. It then loads the certificate, the private key
+and key/certificate match, the trust store only when client-certificate verification is required, and the ALPN
+wire preference list, allocates the alert-state index and reference-counted wrapper, and installs the info,
+ALPN-select, and ClientHello callbacks. An allocation failure is `.refused .allocation none` and can therefore
+be reported before an input-load refusal; every refusal releases everything allocated on the way out. */
 LEAN_EXPORT lean_object *sctls_srv_ctx_new(b_lean_obj_arg server_cert_obj,
                                            b_lean_obj_arg server_key_obj, b_lean_obj_arg ca_obj,
                                            uint8_t require_client_cert, b_lean_obj_arg alpn_obj,

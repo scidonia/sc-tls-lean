@@ -120,9 +120,12 @@
   - `nix develop "path:$PWD" -c bash tests/server/run.sh` — V1–V13, the server-mode record session
     conformance cases. Build `tls-server-contract` first; an absent executable is a harness error (exit 2).
     The runner generates fresh credentials under a temporary directory, compiles the independent OpenSSL 3.5
-    client peer `fixtures/server/peer.c`, and runs one driver invocation per case over `127.0.0.1` loopback;
-    the driver carrier `Tls/Test/ServerMain.lean` owns the socket while the library imports no socket or
-    concurrency runtime.
+    client peer `fixtures/server/peer.c`, and runs one driver invocation per peer case over `127.0.0.1`
+    loopback; the driver carrier `Tls/Test/ServerMain.lean` owns the socket while the library imports no socket
+    or concurrency runtime. `V13-import` is the exception: it runs no loopback peer and starts no readiness
+    file; the driver inspects the six library modules with `Tls/Test/ServerMain.lean` as the affirmative
+    control, checks `Tls/Handshake.lean` imports only `Tls.Config`, and the runner compiles
+    `tests/server/ImportCheck.lean`.
   - `nix develop "path:$PWD" -c bash tests/server/run.sh --case V4-records` — one named server case with
     its peer. `--case` accepts only a shipped V ID; an unknown name exits 2.
   - `nix develop "path:$PWD" -c bash tests/server/run.sh --valgrind` — every server case under memcheck,
@@ -516,11 +519,15 @@ configuration; and no negotiated cipher-suite or protocol-version accessors (`se
   `Session.free` are idempotent. The caller serializes `Context.free` against `Session.new`; no
   multithreaded or concurrent-lane measurement of a shared context was taken.
 - Context validation is the single refusal point and happens before any handshake byte can exist:
-  configuration shape and text checks run before any native call, and the native load then reports
-  certificate load, key load and key/certificate match, trust-store load only when client-certificate
-  verification is required, and ALPN encoding in that order; an allocation failure is
-  `.refused .allocation none`. A `caFile` supplied while `requireClientCert = false` is refused as unused,
-  and a host with no usable trust store still starts a non-mTLS server.
+  configuration shape and text checks run before any native call and are repeated at the native entry
+  before `SSL_CTX` allocation; the native build then allocates `SSL_CTX` and sets the TLS 1.3 version
+  bounds, verify mode, and context options, loads the certificate, the private key and key/certificate
+  match, loads the trust store only when client-certificate verification is required, encodes the ALPN
+  wire preference list, allocates the alert-state index and context wrapper, and installs the info,
+  ALPN-select, and ClientHello callbacks. An allocation failure is `.refused .allocation none` and can
+  be reported before an input-load refusal; a version-bounds failure is `.refused .setup none`. A
+  `caFile` supplied while `requireClientCert = false` is refused as unused, and a host with no usable
+  trust store still starts a non-mTLS server.
 - Client-certificate verification is fail-closed when `requireClientCert = true`, against the platform trust
   store plus optional `caFile`: a missing certificate is `.peerCertificateRequired` (detected by certificate
   absence or ERR 199, not `verify_result`), untrusted chains are `.peerCertificateUntrusted`, expired and

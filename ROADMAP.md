@@ -9,8 +9,8 @@ verified TLS stream or a record-free TLS 1.3 handshake without owning the crypto
 The record-stream session is the extraction of two implementations that share one design today:
 `leanin/c/tls.c` with `LeanIn/Net/Tls.lean`, and `nats-lean/packages/transport-tls`. Both are an
 OpenSSL session driven over memory BIOs: no socket, no callback into Lean, every call
-non-blocking. The record-free handshake session is a second runtime-free session over the same
-bridge and verification policy.
+non-blocking. The server-mode record session and the record-free handshake session are two further
+runtime-free sessions over the same bridge and verification policy.
 
 ## Decisions
 
@@ -25,8 +25,9 @@ bridge and verification policy.
   `Std.Async`. Each runtime's pump lives with that runtime; `examples/blocking/` is a reference
   pump over plain `IO` and is the proof that the session has no hidden runtime dependency.
 - **Module namespace `Tls`**, so that no consumer owns the name.
-- **Client mode only** for `Tls.Session` for now. The record-stream session is structured so server mode
-  can be added without changing the session API.
+- **`Tls.Session` is client mode only; server mode is `Tls.Server`.** `Tls.Session` remains the
+  client-mode record-stream session. Server mode is the separate `Tls.Server` validated context and
+  per-connection record session, so adding it does not change the client session API.
 - **Record-free handshake session.** `Tls.Handshake` exposes a TLS 1.3 handshake session for a
   transport that carries its own record protection. It has client and server roles, no TLS record
   layer, and no socket, BIO, or application I/O. It exchanges phase-tagged handshake message bytes
@@ -35,6 +36,14 @@ bridge and verification policy.
   authenticated completion. `Tls.Handshake` requires TLS 1.3 and OpenSSL 3.5.0 or later, shares
   `Tls.Config` verification policy and `Tls.Error` classification with `Tls.Session`, and adds
   server-role identity errors.
+- **Server-mode record session.** `Tls.Server` exposes a validated immutable server `Context` and a
+  per-connection record `Session` over the same OpenSSL memory-BIO bridge. It is TLS 1.3 only, selects
+  ALPN by server preference with `.allowNone`/`.require`, verifies a required client certificate
+  fail-closed against the platform trust store plus optional `caFile` and exposes the verified subject
+  as RFC 2253 through `peerSubject?`, supports write-half shutdown and `.writeAfterShutdown`,
+  distinguishes clean `close_notify` from `.refused .truncated`, and handles KeyUpdate transparently.
+  Resumption, session tickets, post-handshake authentication, renegotiation, SNI selection/reporting,
+  and `abandon` are not provided in this cut.
 - **Evidence.** Where a profile would normally require a behavior contract, a new repository has
   no pre-fix behavior to fail against. Such an item states that and proves its outcome with
   executable checks, kernel-checked invariant modules, and conformance against independent peers.
@@ -181,6 +190,106 @@ headers, export per-direction `Event.secret` values, and emit the single authent
 distinct terminal application-phase KeyUpdate refusal, and the server-role identity refusals and
 `peerCertificateRequired` are separate constructors. `abort` clears queued events and makes further
 protocol calls fail; `free` is the only and idempotent native release.
+
+### Server-mode record session
+
+`Tls.Server` is the TLS 1.3-only server-side record session in `Tls/Server.lean`; `README.md`
+documents its caller contract and `docs/server-session.md` records its design. Its public surface
+is:
+
+```lean
+namespace Tls.Server
+
+inductive AlpnPolicy where
+  | allowNone
+  | require
+
+structure Config where
+  serverCertFile : String
+  serverKeyFile : String
+  caFile : Option String := none
+  requireClientCert : Bool := false
+  alpn : Array String := #[]
+  alpnPolicy : AlpnPolicy := .require
+
+inductive Error where
+  | refused (error : Tls.Error) (alert : Option UInt8)
+  | serverCertificate
+  | serverKey
+  | serverKeyCheck
+  | noCommonAlpn (alert : Option UInt8)
+  | peerCertificateRequired (alert : Option UInt8)
+  | peerCertificateUntrusted (alert : Option UInt8)
+  | peerCertificateInvalid (alert : Option UInt8)
+  | peerCertificateExpired (alert : Option UInt8)
+  | writeAfterShutdown
+
+def Error.alert? : Error → Option UInt8
+
+opaque Context : Type
+opaque Session : Type
+
+def Context.new (cfg : Config) : IO (Except Error Context)
+def Context.free (ctx : Context) : IO Unit
+def Session.new (ctx : Context) : IO (Except Error Session)
+def Session.handshake (s : Session) : IO (Except Error HandshakeStep)
+def Session.feed (s : Session) (ciphertext : ByteArray) : IO (Except Error Unit)
+def Session.inputEof (s : Session) : IO Unit
+def Session.takeOutput (s : Session) : IO ByteArray
+def Session.read (s : Session) (max : Nat) : IO (Except Error ReadOutcome)
+def Session.write (s : Session) (plaintext : ByteArray) (offset : USize := 0)
+  : IO (Except Error WriteOutcome)
+def Session.shutdown (s : Session) : IO ShutdownOutcome
+def Session.selectedAlpn (s : Session) : IO (Option String)
+def Session.failure? (s : Session) : IO (Option Error)
+def Session.peerSubject? (s : Session) : IO (Option String)
+def Session.free (s : Session) : IO Unit
+
+end Tls.Server
+```
+
+The context is created once with `Context.new`; configuration shape and text checks refuse
+configuration errors before any native call, and certificate, key, key-check, trust-store, ALPN,
+and allocation refusals happen before any handshake byte can exist. A refused context yields no
+`Session`. `Tls.Server.Error` tags 0–9 are `refused`, `serverCertificate`, `serverKey`,
+`serverKeyCheck`, `noCommonAlpn`, `peerCertificateRequired`, `peerCertificateUntrusted`,
+`peerCertificateInvalid`, `peerCertificateExpired`, and `writeAfterShutdown`; `Error.alert?`
+reports the carried alert for tags 0 and 4–8. `Tls.Error` tags 0–12 and `Tls.Handshake.Error` tags
+0–5 are unchanged.
+
+ALPN selection uses server preference: the first configured protocol the client offers is
+selected, `selectedAlpn` reports a configured UTF-8 protocol only after a completed handshake, and
+unmatched offers or an absent or present-but-empty ALPN extension under `.require` refuse
+`.noCommonAlpn (some 120)` before ServerHello. Client-certificate verification is fail-closed
+only when `requireClientCert = true`, against the platform trust store plus optional `caFile`, with
+no hostname check; missing, untrusted, expired/not-yet-valid, and malformed certificates are
+`.peerCertificateRequired`, `.peerCertificateUntrusted`, `.peerCertificateExpired`, and
+`.peerCertificateInvalid`, and `peerSubject?` exposes the verified subject in RFC 2253 UTF-8 form
+only after completed verification.
+
+`Session.shutdown` closes the write half on the first call; later writes return
+`.error .writeAfterShutdown`, `queued` puts `close_notify` in `takeOutput`, and only a peer
+`close_notify` yields `.ok .eof` while `inputEof` without one yields `.error (.refused .truncated
+alert)`. Incoming KeyUpdate is transparent (`Tls.Server.Error` has no `keyUpdate`), answered with
+the next server write. Resumption, session tickets, post-handshake authentication, renegotiation,
+SNI selection/reporting, `abandon`, 0-RTT, OCSP/CRL, multiple certificates, and negotiated
+cipher-suite or protocol-version accessors are not provided.
+
+A `Context` is immutable after creation, refcounted atomically, and serves sequential and
+interleaved sessions; live sessions survive `Context.free`, and frees are idempotent. Concurrent
+`Session.new` calls are permitted by design, but no multithreaded or concurrent-lane measurement
+has been taken; the caller serializes `Context.free` against `Session.new`. Handshake `wantOutput`,
+read `wantWrite`, write `wantRead`/`wantWrite`, and shutdown `wantRead`/`wantWrite` are defined by
+the outcome types and bridge but are not individually exercised by a V case; alert codes and
+verify results are the OpenSSL 3.5.8 baseline while the classification predicates are the
+contract.
+
+Conformance: `nix develop "path:$PWD" -c lake build tls-server-contract` then
+`nix develop "path:$PWD" -c bash tests/server/run.sh` (filter with `--case <id>`; `--valgrind`
+checks leaks). The independent OpenSSL 3.5 client is `fixtures/server/peer.c`, the loopback driver
+is `Tls/Test/ServerMain.lean`, and `V13-import` runs no peer or loopback socket. Scenario IDs
+V1–V13 are recorded in `AGENTS.md` and the per-case contracts in
+`tests/server/server.contract.md`.
 
 ## Release plan
 
