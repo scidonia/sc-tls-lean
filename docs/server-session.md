@@ -770,12 +770,13 @@ The runner mirrors `tests/handshake/run.sh` conventions:
 - Runs one invocation of the driver per peer case over 127.0.0.1 loopback. The driver's Lean test
   carrier owns the loopback socket, accepts the peer connection, and pumps `Tls.Server` with bytes
   read and written on that socket; the peer is an OpenSSL client process connecting to 127.0.0.1.
-  No public network is used. Each peer case starts one independent client process per connection,
-  except `V14-concurrent`, which starts five independent peer processes in order — the sequential
-  seed-0 control and four seeded workers — and passes `--evidence-file <temporary path>` to the
-  driver so the runner can check the observed OS-thread identities, barrier participants, payload
-  seeds, and timestamps. The `V13-import` case is the one exception: it starts no listener or
-  peer, starts no readiness file, and inspects the six library modules `Tls.lean`, `Tls/Config.lean`,
+  No public network is used. A peer case starts one independent client process per connection, or
+  one process across several connections for `--connections` cases; `V14-concurrent` starts five
+  independent peer processes in order — the sequential seed-0 control and four seeded workers —
+  and passes `--evidence-file <temporary path>` to the driver so the runner can check the observed
+  OS-thread identities, barrier participants, payload seeds, and timestamps. The `V13-import` case
+  is the one exception: it starts no listener or peer, starts no readiness file, and inspects the
+  six library modules `Tls.lean`, `Tls/Config.lean`,
   `Tls/Session.lean`, `Tls/Handshake.lean`, `Tls/Server.lean`, and `Tls/Policy.lean` for `Std.Async`
   and `LeanIn` with `Tls/Test/ServerMain.lean` as the affirmative control; it also checks that
   `Tls/Handshake.lean` imports only `Tls.Config`, and the runner compiles

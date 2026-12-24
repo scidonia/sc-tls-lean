@@ -208,11 +208,12 @@ Filter with `--case <id>` (an unknown case exits 2); `--valgrind` checks zero de
 leaks, including `V14-concurrent`. The runner generates fresh credentials, compiles the independent
 OpenSSL 3.5 client `fixtures/server/peer.c`, and runs the driver `Tls/Test/ServerMain.lean`, which
 owns the loopback socket and pumps `Tls.Server` over it. Peer cases use `127.0.0.1`; `V14-concurrent`
-starts a sequential control peer and four dedicated-thread worker peers over loopback and checks the
-driver's thread-evidence file, and `--case V14-concurrent` (optionally with `--valgrind`) runs that
-case alone. `V13-import` starts no peer, listener, or loopback socket and instead inspects the library
-modules and compiles `tests/server/ImportCheck.lean`. Scenario IDs V1–V14 are recorded in `AGENTS.md`,
-and per-case assertions live in `tests/server/server.contract.md`.
+runs four dedicated OS-thread workers in the driver, starts a sequential control peer and four
+independent worker peers over loopback, and checks the driver's thread-evidence file. `--case
+V14-concurrent` (optionally with `--valgrind`) runs that case alone. `V13-import` starts no peer,
+listener, or loopback socket and instead inspects the library modules and compiles
+`tests/server/ImportCheck.lean`. Scenario IDs V1–V14 are recorded in `AGENTS.md`, and per-case
+assertions live in `tests/server/server.contract.md`.
 
 ## Record-free TLS 1.3 handshake session
 

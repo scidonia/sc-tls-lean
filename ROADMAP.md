@@ -294,9 +294,10 @@ Conformance: `nix develop "path:$PWD" -c lake build tls-server-contract` then
 `nix develop "path:$PWD" -c bash tests/server/run.sh` (filter with `--case <id>`; `--valgrind`
 checks leaks, including `V14-concurrent`). The independent OpenSSL 3.5 client is
 `fixtures/server/peer.c`, the loopback driver is `Tls/Test/ServerMain.lean`, `V14-concurrent`
-starts a sequential control peer and four dedicated-thread worker peers over loopback and checks
-the driver's thread-evidence file, and `V13-import` runs no peer or loopback socket. Scenario IDs
-V1–V14 are recorded in `AGENTS.md` and the per-case contracts in `tests/server/server.contract.md`.
+runs four dedicated OS-thread workers in the driver, starts a sequential control peer and four
+independent worker peers over loopback, and checks the driver's thread-evidence file, while
+`V13-import` runs no peer or loopback socket. Scenario IDs V1–V14 are recorded in `AGENTS.md` and
+the per-case contracts in `tests/server/server.contract.md`.
 
 ## Release plan
 
