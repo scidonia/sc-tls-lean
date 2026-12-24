@@ -413,7 +413,7 @@ after a disposable OpenSSL spike and downstream consumer review, the server-mode
 implementation with conformance contracts against an independent OpenSSL client, and the
 reader-facing documentation pass verifying every advertised claim and correcting the design
 record's allocation-order wording against the merged bridge and the stale server-load wording in
-AGENTS.md. The three items are serialized by
+AGENTS.md and the server-context bridge comment in c/openssl.c. The three items are serialized by
 consumption: the design fixes the API and error vocabulary, the implementation produces the surface
 and its conformance contracts, and documentation advertises the route only after those contracts
 are pinned.
@@ -466,6 +466,34 @@ are pinned.
             "docs/server-session.md",
             "Tls/Server.lean",
             "AGENTS.md"
+          ],
+          "basis": "shared-surface"
+        }
+      ]
+    },
+    {
+      "revision": 4,
+      "source": "#proposal",
+      "reason": "S2 wiki stage found the sctls_srv_ctx_new comment in c/openssl.c still states the retired certificate-first load order and omits early SSL_CTX/allocation refusals; S2 corrects that comment only against merged c/openssl.c",
+      "changes": [
+        {
+          "item": "S2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "README.md",
+            "ROADMAP.md",
+            "docs/server-session.md",
+            "Tls/Server.lean",
+            "AGENTS.md"
+          ],
+          "to": [
+            "README.md",
+            "ROADMAP.md",
+            "docs/server-session.md",
+            "Tls/Server.lean",
+            "AGENTS.md",
+            "c/openssl.c"
           ],
           "basis": "shared-surface"
         }
@@ -575,7 +603,8 @@ are pinned.
         "ROADMAP.md",
         "docs/server-session.md",
         "Tls/Server.lean",
-        "AGENTS.md"
+        "AGENTS.md",
+        "c/openssl.c"
       ],
       "profile": "Standard",
       "workflow": "build-first",
