@@ -411,7 +411,8 @@ terminate TLS for HTTP/1.1, HTTP/2 and WebSocket connections without an external
 (sc-http-lean#238). The work is one design record fixing the public contract and error vocabulary
 after a disposable OpenSSL spike and downstream consumer review, the server-mode record session
 implementation with conformance contracts against an independent OpenSSL client, and the
-reader-facing documentation pass verifying every advertised claim. The three items are serialized by
+reader-facing documentation pass verifying every advertised claim and correcting the design
+record's allocation-order wording against the merged bridge. The three items are serialized by
 consumption: the design fixes the API and error vocabulary, the implementation produces the surface
 and its conformance contracts, and documentation advertises the route only after those contracts
 are pinned.
@@ -419,6 +420,31 @@ are pinned.
 ```json
 {
   "version": 2,
+  "amendments": [
+    {
+      "revision": 2,
+      "source": "#proposal",
+      "reason": "S1 wiki stage found docs/server-session.md allocation-order wording and the Tls/Server.lean Context.new docstring disagree with the merged bridge allocation order; S2 documentation pass owns the wording correction, and README/ROADMAP documentation",
+      "changes": [
+        {
+          "item": "S2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "README.md",
+            "ROADMAP.md"
+          ],
+          "to": [
+            "README.md",
+            "ROADMAP.md",
+            "docs/server-session.md",
+            "Tls/Server.lean"
+          ],
+          "basis": "boundary"
+        }
+      ]
+    }
+  ],
   "collector": "dag-server-tls",
   "base": "766d720d0cc55416b634772b192f807265c2e6c2",
   "merge": "merge",
@@ -449,6 +475,11 @@ are pinned.
       "interface": "SRVDESIGN",
       "commit": "02398b3f172b27efa0fbec1545b4a672a2f04474",
       "reason": "D0 design record merged with both downstream reviews closed"
+    },
+    {
+      "interface": "SRVAPI",
+      "commit": "541d1a953e6d0055b54e0e9ab09f0e23cb70f818",
+      "reason": "S1 server-mode record session implementation and conformance suite merged"
     }
   ],
   "items": [
@@ -514,7 +545,9 @@ are pinned.
       ],
       "ownedPaths": [
         "README.md",
-        "ROADMAP.md"
+        "ROADMAP.md",
+        "docs/server-session.md",
+        "Tls/Server.lean"
       ],
       "profile": "Standard",
       "workflow": "build-first",
