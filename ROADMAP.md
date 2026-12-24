@@ -444,7 +444,13 @@ are pinned.
       ]
     }
   ],
-  "settlements": [],
+  "settlements": [
+    {
+      "interface": "SRVDESIGN",
+      "commit": "02398b3f172b27efa0fbec1545b4a672a2f04474",
+      "reason": "D0 design record merged with both downstream reviews closed"
+    }
+  ],
   "items": [
     {
       "id": "D0",
