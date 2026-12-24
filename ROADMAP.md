@@ -412,7 +412,8 @@ terminate TLS for HTTP/1.1, HTTP/2 and WebSocket connections without an external
 after a disposable OpenSSL spike and downstream consumer review, the server-mode record session
 implementation with conformance contracts against an independent OpenSSL client, and the
 reader-facing documentation pass verifying every advertised claim and correcting the design
-record's allocation-order wording against the merged bridge. The three items are serialized by
+record's allocation-order wording against the merged bridge and the stale server-load wording in
+AGENTS.md. The three items are serialized by
 consumption: the design fixes the API and error vocabulary, the implementation produces the surface
 and its conformance contracts, and documentation advertises the route only after those contracts
 are pinned.
@@ -441,6 +442,32 @@ are pinned.
             "Tls/Server.lean"
           ],
           "basis": "boundary"
+        }
+      ]
+    },
+    {
+      "revision": 3,
+      "source": "#proposal",
+      "reason": "S2 wiki stage found two stale AGENTS.md claims (native-load order allocation wording; V13-import not loopback) outside S2's initial ownership; S2 corrects those documentation claims against merged c/openssl.c and tests/server/run.sh with no behavior change",
+      "changes": [
+        {
+          "item": "S2",
+          "field": "ownedPaths",
+          "kind": "ownership",
+          "from": [
+            "README.md",
+            "ROADMAP.md",
+            "docs/server-session.md",
+            "Tls/Server.lean"
+          ],
+          "to": [
+            "README.md",
+            "ROADMAP.md",
+            "docs/server-session.md",
+            "Tls/Server.lean",
+            "AGENTS.md"
+          ],
+          "basis": "shared-surface"
         }
       ]
     }
@@ -547,7 +574,8 @@ are pinned.
         "README.md",
         "ROADMAP.md",
         "docs/server-session.md",
-        "Tls/Server.lean"
+        "Tls/Server.lean",
+        "AGENTS.md"
       ],
       "profile": "Standard",
       "workflow": "build-first",
