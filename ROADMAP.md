@@ -217,7 +217,7 @@ The HTTP client (`sc-http-lean`) consumes this package in both of its runtime ad
 carries it. That work is not an item of this roadmap. A transport that carries its own record
 protection consumes the record-free `Tls.Handshake` session instead of `Tls.Session`.
 
-```json
+```text
 {
   "version": 2,
   "amendments": [
@@ -399,6 +399,126 @@ protection consumes the record-free `Tls.Handshake` session instead of `Tls.Sess
         "`git log --oneline` shows `release: 0.4.0` as the only commit past the last merged item"
       ],
       "commit": "release: 0.4.0"
+    }
+  ]
+}
+```
+
+## Server-mode record session
+
+`Tls.Session` is client mode only. HTTP servers need a runtime-free server-side record session to
+terminate TLS for HTTP/1.1, HTTP/2 and WebSocket connections without an external proxy
+(sc-http-lean#238). The work is one design record fixing the public contract and error vocabulary
+after a disposable OpenSSL spike and downstream consumer review, the server-mode record session
+implementation with conformance contracts against an independent OpenSSL client, and the
+reader-facing documentation pass verifying every advertised claim. The three items are serialized by
+consumption: the design fixes the API and error vocabulary, the implementation produces the surface
+and its conformance contracts, and documentation advertises the route only after those contracts
+are pinned.
+
+```json
+{
+  "version": 2,
+  "collector": "dag-server-tls",
+  "base": "766d720d0cc55416b634772b192f807265c2e6c2",
+  "merge": "merge",
+  "delivery": "branch",
+  "ci": "advisory",
+  "gate": "nix develop \"path:$PWD\" -c bash -c 'lake build tls-contract && { test ! -f tests/server/run.sh || { lake build tls-server-contract && bash tests/server/run.sh; }; } && bash tests/suite/run.sh && bash tests/bridge/run.sh && bash tests/handshake/run.sh && lake env lean tests/policy/Check.lean'",
+  "interfaces": [
+    {
+      "id": "SRVDESIGN",
+      "name": "server-mode record session public API, error vocabulary, and C bridge design",
+      "owner": "D0",
+      "surface": [
+        "docs/server-session.md"
+      ]
+    },
+    {
+      "id": "SRVAPI",
+      "name": "server-mode record session public surface and native bridge",
+      "owner": "S1",
+      "surface": [
+        "Tls/Server.lean",
+        "c/openssl.c"
+      ]
+    }
+  ],
+  "settlements": [],
+  "items": [
+    {
+      "id": "D0",
+      "title": "Design server record-session contract",
+      "outcome": "A committed design record in docs/server-session.md fixes the server-mode record session's public API (validated server context, per-connection session operations, ALPN selection and no-ALPN policy, optional fail-closed client-certificate verification, verified peer identity, write-half shutdown and truncation outcomes, typed error vocabulary), the C bridge mapping and tag-order constraints, and the independent-peer conformance driver shape; a disposable OpenSSL spike confirms server-mode memory-BIO mechanics, and both downstream consumers (sc-http-lean and leanin-quic) reviewed the draft with no unresolved objection.",
+      "dependsOn": [],
+      "ownedPaths": [
+        "docs/server-session.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/d0-design",
+      "evidence": [
+        "docs/server-session.md committed with the decided API, error taxonomy, C bridge mapping, ALPN and client-certificate policy, shutdown and truncation outcomes, and open-question closure",
+        "disposable spike observations of a server-mode OpenSSL record session over memory BIOs: TLS 1.3 handshake roles, ALPN server selection and no-common refusal, client-certificate verify modes, verified client subject access, close_notify versus abrupt EOF, and KeyUpdate behaviour",
+        "downstream review record: sc-http-lean and leanin-quic responses to the API draft, with every requested change resolved or recorded as out of scope"
+      ],
+      "commit": "tls: design the server-mode record session"
+    },
+    {
+      "id": "S1",
+      "title": "Implement server-mode record session",
+      "outcome": "The package provides a validated server context and per-connection runtime-free record session (Tls.Server) that completes a TLS 1.3 server handshake against an independent OpenSSL client, selects ALPN from the server preference list with a configurable no-ALPN policy, optionally verifies a client certificate fail-closed and exposes the verified subject, carries full-duplex application records through read, write, and write-half shutdown, and reports typed setup, ALPN, identity, handshake, close_notify, and truncation outcomes; server identity refusals occur before any handshake byte and existing client behaviour is unchanged.",
+      "dependsOn": [
+        "D0"
+      ],
+      "consumes": [
+        "SRVDESIGN"
+      ],
+      "ownedPaths": [
+        "c/openssl.c",
+        "Tls/Server.lean",
+        "Tls.lean",
+        "lakefile.lean",
+        "Tls/Test/",
+        "fixtures/server/",
+        "tests/server/",
+        "AGENTS.md"
+      ],
+      "profile": "Assurance",
+      "workflow": "build-first",
+      "branch": "wi/s1-server-session",
+      "evidence": [
+        "the server conformance driver runs the public server session against an independent OpenSSL client peer over loopback and proves handshake, bidirectional records, write-half shutdown with close_notify, and clean close versus abrupt truncation",
+        "server context setup refusals for missing, malformed, and mismatched certificate or key pairs occur before any handshake byte, with complete-pair and no-client-auth controls",
+        "ALPN server preference selection, no-common-protocol refusal, and the configurable no-ALPN policy are each observed against an independent client, with selected-protocol reporting",
+        "client-certificate verification rows cover required-and-trusted, untrusted, expired, and missing client certificates fail-closed, with verified client subject reporting and a trusted control",
+        "unchanged client suite, bridge, handshake, server suite, and policy invariant checks are green on the item commit"
+      ],
+      "commit": "tls: add the server-mode record session"
+    },
+    {
+      "id": "S2",
+      "title": "Document server record session and verify advertised claims",
+      "outcome": "README.md and ROADMAP.md document the server-mode record session's public API, error vocabulary, ALPN and client-certificate policy, conformance commands, and limits; every advertised route and status claim matches a pinned conformance contract, the record-free handshake documentation remains accurate, and the full gate is green on the collector tip.",
+      "dependsOn": [
+        "S1"
+      ],
+      "consumes": [
+        "SRVAPI"
+      ],
+      "ownedPaths": [
+        "README.md",
+        "ROADMAP.md"
+      ],
+      "profile": "Standard",
+      "workflow": "build-first",
+      "branch": "wi/s2-docs",
+      "evidence": [
+        "every README and ROADMAP claim about the server session is checked against the public API and an executed server conformance case",
+        "documentation states the measured limits and keeps client and record-free handshake statements accurate",
+        "the full gate including the server suite is green on the collector tip, and the DAG plan block in ROADMAP.md is preserved"
+      ],
+      "commit": "docs: document the server-mode record session"
     }
   ]
 }
