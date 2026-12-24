@@ -4,13 +4,14 @@ These are the behavior contracts for the public `Tls.Server` context and record 
 independent OpenSSL 3.5 client peer fixture. The scenario IDs are stable.
 
 The driver `tls-server-contract` owns the loopback listener and is the only carrier socket; the
-library under test owns no socket and imports no concurrency runtime. The fixture
-`fixtures/server/peer.c` is a separate OpenSSL client process that shares no code with the Lean
-bridge and reports its own observations as structured `key=value` lines. Credentials are generated
+library under test owns no socket and imports no concurrency runtime. One or more independent
+processes of the fixture `fixtures/server/peer.c` share no code with the Lean bridge and report
+their own observations as structured `key=value` lines; the driver may also write a case-specific
+structured `key=value` evidence file that the runner checks. Credentials are generated
 under a temporary directory for every run; no private key is committed, no public network is used,
 and no external service, model, or clock is reached. Timeouts are watchdogs only, never an
 assertion. Every case starts with the driver writing `127.0.0.1:<port>\n` to its readiness file and
-the runner connecting the peer to that loopback port.
+the runner connecting the peer or peers to that loopback port.
 
 ## V1 — Context setup and validation
 
@@ -633,3 +634,38 @@ the runner connecting the peer to that loopback port.
   the module that imports only it.
 - **Why:** Pins the runtime-free library import closure and `Tls.Handshake` usability without
   `Tls.Server`.
+
+## V14 — Concurrent context sharing
+
+### V14-concurrent
+
+- **Actor:** A listener sharing one immutable `Tls.Server.Context` across dedicated OS threads.
+- **Boundary:** Public `Context.new`, `Session.new`, session operations, and `Context.free`; one
+  sequential control peer and four concurrent worker peers over loopback; and the driver's
+  thread-evidence file checked by the runner.
+- **Given:** One context with ALPN `h2` and `.require`; a sequential control peer sending its
+  seed-0 4096-byte payload; four worker peers each sending its own distinct seeded 4096-byte payload
+  (seeds 1, 2, 3, and 4); four dedicated OS-thread workers and a barrier with five participants (the
+  main thread plus the four workers).
+- **When:** The driver completes the sequential control session on the main thread over the shared
+  context, accepts the four worker connections, spawns the four dedicated-thread workers, joins them
+  at the barrier, and the workers concurrently call `Session.new` on the same context, complete their
+  handshakes, negotiate `h2`, echo their own payloads, close cleanly, and free their own sessions;
+  the main thread joins every worker and frees the context.
+- **Then:** All five peers report handshake completion, verified subject `CN=localhost`,
+  `verify_result=0`, ALPN `h2`, `sent_len=4096`, `echo_len=4096`, `echo_match=1`, `sent_shutdown=1`,
+  `received_shutdown=1`, `stream=closed`, and `alert=0`; the control payload matches seed 0; the
+  evidence file reports `worker_count=4`, `payload_size=4096`, `barrier_participants=5`, four numeric
+  worker thread ids distinct from each other and from `main_thread`; each worker's
+  `session_new_thread` and `handshake_thread` equal its `thread`; the four payload seeds are exactly
+  1, 2, 3, and 4; every timestamp pair is numeric with `end >= start`; no session errors or
+  cross-talk occur; the context is freed after the joins; and `--valgrind` reports zero definite and
+  indirect leaks.
+- **Relational bindings:** Each worker's `session_new_thread` and `handshake_thread` are bound to its
+  `thread` id; all four worker thread ids and `main_thread` are pairwise distinct; each worker's
+  `payload_seed` is bound to the distinct payload it echoed and the matching peer process; the
+  control payload is bound to seed 0 on the same context; each peer's echo report is bound to its
+  own payload and its server subject to the generated certificate; each timestamp's end is bound to
+  at least its start.
+- **Why:** Pins concurrent `Session.new` and independent per-thread session exchanges on one shared
+  immutable context, with a same-invocation sequential control and observed OS-thread identities.

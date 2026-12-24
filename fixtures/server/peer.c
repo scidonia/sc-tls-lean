@@ -51,6 +51,7 @@
     --mode <mode>           one of the modes above (default handshake)
     --payload-hex <hex>     exact payload bytes
     --payload-pattern <n>   deterministic payload pattern: byte i = (i * 31 + 7) mod 256
+    --payload-seed <n>      pattern seed 0..255 (default 0): byte i = (i * 31 + 7 + seed * 131) mod 256
     --ku-type <type>        not-requested or requested
     --ku-data-hex <hex>     application data sent in the same KeyUpdate flight
     --alert-desc <n>        fatal alert description to encrypt (fatal-alert mode, default 80)
@@ -96,6 +97,7 @@ typedef struct {
   const char *mode;
   const char *payload_hex;
   long payload_pattern;
+  long payload_seed;
   const char *ku_type;
   const char *ku_data_hex;
   int alert_desc;
@@ -273,6 +275,14 @@ static int parse_options(int argc, char **argv, peer_options *opt) {
         return 0;
       }
       opt->payload_pattern = parsed;
+    } else if (strcmp(flag, "--payload-seed") == 0) {
+      char *end = NULL;
+      long parsed = strtol(value, &end, 10);
+      if (end == NULL || *end != '\0' || parsed < 0 || parsed > 255) {
+        fprintf(stderr, "peer: invalid --payload-seed %s\n", value);
+        return 0;
+      }
+      opt->payload_seed = parsed;
     } else if (strcmp(flag, "--ku-type") == 0) {
       opt->ku_type = value;
     } else if (strcmp(flag, "--ku-data-hex") == 0) {
@@ -314,7 +324,7 @@ static int build_payload(const peer_options *opt, unsigned char **out, size_t *l
     unsigned char *bytes = malloc(length == 0 ? 1 : length);
     if (bytes == NULL) return 0;
     for (size_t i = 0; i < length; i++) {
-      bytes[i] = (unsigned char)((i * 31 + 7) & 0xff);
+      bytes[i] = (unsigned char)(((i * 31 + 7) + (size_t)opt->payload_seed * 131) & 0xff);
     }
     *out = bytes;
     *len_out = length;
@@ -1366,6 +1376,7 @@ static int run_tls_mode(const peer_options *opt) {
     report_int("received_len", (long)received_len);
     report_int("received_shutdown", clean ? 1 : 0);
     report_str("stream", stream);
+    report_int("alert", g_alert_in);
     free(received);
   } else if (strcmp(opt->mode, "send-close") == 0) {
     unsigned char trigger[1];

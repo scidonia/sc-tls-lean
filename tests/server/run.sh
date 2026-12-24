@@ -4,14 +4,16 @@
 #
 # Generates fresh credentials under a temporary directory, builds the independent OpenSSL client peer
 # fixture, launches one driver invocation per case with a loopback readiness file, starts the peer
-# connections in the case's order, and checks the driver's single result line and the peer's
-# structured observations. With --valgrind the driver runs under memcheck and requires zero definite
-# and indirect leaks. The V13-import case also compiles tests/server/ImportCheck.lean.
+# connections in the case's order, and checks the driver's single result line, the peer's structured
+# observations, and any case evidence file. With --valgrind the driver runs under memcheck and
+# requires zero definite and indirect leaks. The V13-import case also compiles
+# tests/server/ImportCheck.lean.
 #
 # Usage:
-#   tests/server/run.sh                         all V1-V13 cases
+#   tests/server/run.sh                         all V1-V14 cases
 #   tests/server/run.sh --case V4-records       one named case
 #   tests/server/run.sh --case V12-reuse --valgrind
+#   tests/server/run.sh --case V14-concurrent    concurrent shared-context case with thread evidence
 #   tests/server/run.sh --valgrind              all V cases under memcheck
 #
 # Exit status: 0 every selected case passed; 1 a case failed; 2 the harness could not run.
@@ -70,7 +72,7 @@ if [ "$filter_set" -eq 1 ]; then
     V3-tampered | V3-malformed | V4-records | V5-chunked | V6-close | \
     V6-write-after-shutdown | V6-truncated | V6-shutdown-incomplete | V6-write-after-peer-close | \
     V7-keyupdate | V8-tickets | V9-tls12 | V9-malformed-hello | V10-accessors | V11-released | \
-    V12-reuse | V13-import) ;;
+    V12-reuse | V13-import | V14-concurrent) ;;
   *)
     printf 'server: unknown case %s\n' "$filter" >&2
     exit 2
@@ -1036,6 +1038,152 @@ check_V12_reuse() {
   peer_require_kv 3 received_shutdown 1 "V12-reuse live interleaved session"
 }
 
+check_V14_concurrent() {
+  local index
+  for index in 0 1 2 3 4; do
+    peer_require_kv "$index" handshake complete "V14-concurrent peer $index"
+    peer_require_kv "$index" alpn h2 "V14-concurrent peer $index"
+    peer_require_kv "$index" server_subject CN=localhost "V14-concurrent peer $index"
+    peer_require_kv "$index" verify_result 0 "V14-concurrent peer $index"
+    peer_require_kv "$index" sent_len 4096 "V14-concurrent peer $index"
+    peer_require_kv "$index" echo_len 4096 "V14-concurrent peer $index"
+    peer_require_kv "$index" echo_match 1 "V14-concurrent peer $index"
+    peer_require_kv "$index" sent_shutdown 1 "V14-concurrent peer $index"
+    peer_require_kv "$index" received_shutdown 1 "V14-concurrent peer $index"
+    peer_require_kv "$index" stream closed "V14-concurrent peer $index"
+    peer_require_kv "$index" alert 0 "V14-concurrent peer $index"
+  done
+  local evidence="$tmp/threads-V14-concurrent"
+  if [ ! -f "$evidence" ]; then
+    case_problem "V14-concurrent: the driver wrote no thread evidence file"
+    return 0
+  fi
+  local report=""
+  report=$(awk '
+    function problem(message) { print message }
+    function numeric(value) { return value ~ /^[0-9]+$/ }
+    function canonical(value) {
+      sub(/^0+/, "", value)
+      if (value == "") value = "0"
+      return value
+    }
+    function decimal_ge(a, b) {
+      a = sprintf("%s", a)
+      b = sprintf("%s", b)
+      if (length(a) != length(b)) return length(a) > length(b)
+      return a >= b
+    }
+    function need_exact(key, expected) {
+      if (!(key in values)) { problem("missing key " key); return 0 }
+      if (values[key] != expected) { problem(key "=" values[key] " expected " expected); return 0 }
+      return 1
+    }
+    function require_numeric(key) {
+      if (!(key in values)) { problem("missing key " key); return 0 }
+      if (!numeric(values[key])) { problem(key "=" values[key] " is not numeric"); return 0 }
+      return 1
+    }
+    {
+      if ($0 == "") next
+      pos = index($0, "=")
+      if (pos < 2) { problem("malformed line " $0); next }
+      key = substr($0, 1, pos - 1)
+      value = substr($0, pos + 1)
+      if (key in seen) { problem("duplicate key " key); next }
+      seen[key] = 1
+      values[key] = value
+    }
+    END {
+      expected["worker_count"] = 1
+      expected["payload_size"] = 1
+      expected["barrier_participants"] = 1
+      expected["main_thread"] = 1
+      for (i = 1; i <= 4; i++) {
+        prefix = "worker_" i "_"
+        expected[prefix "thread"] = 1
+        expected[prefix "session_new_thread"] = 1
+        expected[prefix "handshake_thread"] = 1
+        expected[prefix "payload_seed"] = 1
+        expected[prefix "session_new_start_ns"] = 1
+        expected[prefix "session_new_end_ns"] = 1
+        expected[prefix "flow_start_ns"] = 1
+        expected[prefix "flow_end_ns"] = 1
+      }
+      for (key in seen) {
+        if (!(key in expected)) problem("unexpected key " key)
+      }
+      need_exact("worker_count", "4")
+      need_exact("payload_size", "4096")
+      need_exact("barrier_participants", "5")
+      if (require_numeric("main_thread")) main_tid = canonical(values["main_thread"])
+      else main_tid = ""
+      for (i = 1; i <= 4; i++) {
+        prefix = "worker_" i "_"
+        have_thread = require_numeric(prefix "thread")
+        have_new_thread = require_numeric(prefix "session_new_thread")
+        have_handshake_thread = require_numeric(prefix "handshake_thread")
+        have_seed = require_numeric(prefix "payload_seed")
+        have_new_start = require_numeric(prefix "session_new_start_ns")
+        have_new_end = require_numeric(prefix "session_new_end_ns")
+        have_flow_start = require_numeric(prefix "flow_start_ns")
+        have_flow_end = require_numeric(prefix "flow_end_ns")
+        if (have_thread) thread_id[i] = canonical(values[prefix "thread"])
+        else thread_id[i] = ""
+        if (have_thread && have_new_thread &&
+            canonical(values[prefix "session_new_thread"]) != thread_id[i])
+          problem(prefix "session_new_thread=" values[prefix "session_new_thread"] " differs from " prefix "thread=" values[prefix "thread"])
+        if (have_thread && have_handshake_thread &&
+            canonical(values[prefix "handshake_thread"]) != thread_id[i])
+          problem(prefix "handshake_thread=" values[prefix "handshake_thread"] " differs from " prefix "thread=" values[prefix "thread"])
+        if (have_seed) {
+          seed[i] = canonical(values[prefix "payload_seed"])
+          if (seed[i] + 0 < 1 || seed[i] + 0 > 4)
+            problem(prefix "payload_seed=" values[prefix "payload_seed"] " is outside 1..4")
+        } else seed[i] = ""
+        if (have_new_start && have_new_end &&
+            !decimal_ge(values[prefix "session_new_end_ns"], values[prefix "session_new_start_ns"]))
+          problem(prefix "session_new_end_ns=" values[prefix "session_new_end_ns"] " is earlier than " prefix "session_new_start_ns=" values[prefix "session_new_start_ns"])
+        if (have_flow_start && have_flow_end &&
+            !decimal_ge(values[prefix "flow_end_ns"], values[prefix "flow_start_ns"]))
+          problem(prefix "flow_end_ns=" values[prefix "flow_end_ns"] " is earlier than " prefix "flow_start_ns=" values[prefix "flow_start_ns"])
+      }
+      count = 0
+      if (main_tid != "") {
+        count++
+        tid_value[count] = main_tid
+        tid_name[count] = "main_thread"
+      }
+      for (i = 1; i <= 4; i++) {
+        if (thread_id[i] != "") {
+          count++
+          tid_value[count] = thread_id[i]
+          tid_name[count] = "worker_" i "_thread"
+        }
+      }
+      for (a = 1; a <= count; a++) {
+        for (b = a + 1; b <= count; b++) {
+          if (tid_value[a] == tid_value[b])
+            problem("thread id " tid_value[a] " is shared by " tid_name[a] " and " tid_name[b])
+        }
+      }
+      for (a = 1; a <= 4; a++) {
+        if (seed[a] == "") continue
+        for (b = a + 1; b <= 4; b++) {
+          if (seed[b] != "" && seed[a] == seed[b])
+            problem("payload seed " seed[a] " is shared by workers " a " and " b)
+        }
+      }
+    }
+  ' "$evidence") || {
+    case_problem "V14-concurrent: the evidence checker failed"
+    return 0
+  }
+  local line
+  while IFS= read -r line; do
+    [ -n "$line" ] && case_problem "V14-concurrent evidence: $line"
+  done <<<"$report"
+}
+
 # ---- Case scenarios ----
 
 case_V1_setup_path() {
@@ -1299,6 +1447,19 @@ case_V12_reuse() {
   finish_case V12-reuse check_V12_reuse
 }
 
+case_V14_concurrent() {
+  rm -f "$tmp/threads-V14-concurrent"
+  start_case_driver V14-concurrent --evidence-file "$tmp/threads-V14-concurrent"
+  peer_start V14-control --mode echo --ca "$ca_cert" --alpn h2 \
+    --payload-pattern 4096 --payload-seed 0
+  local seed
+  for seed in 1 2 3 4; do
+    peer_start "V14-worker-$seed" --mode echo --ca "$ca_cert" --alpn h2 \
+      --payload-pattern 4096 --payload-seed "$seed"
+  done
+  finish_case V14-concurrent check_V14_concurrent
+}
+
 case_V13_import() {
   reset_case
   current_case=V13-import
@@ -1404,6 +1565,7 @@ if [ "$filter_set" -eq 0 ] || [ "$filter" = V10-accessors ]; then case_V10_acces
 if [ "$filter_set" -eq 0 ] || [ "$filter" = V11-released ]; then case_V11_released; fi
 if [ "$filter_set" -eq 0 ] || [ "$filter" = V12-reuse ]; then case_V12_reuse; fi
 if [ "$filter_set" -eq 0 ] || [ "$filter" = V13-import ]; then case_V13_import; fi
+if [ "$filter_set" -eq 0 ] || [ "$filter" = V14-concurrent ]; then case_V14_concurrent; fi
 
 if [ "$filter_set" -eq 1 ]; then
   printf 'server: %d case(s), %d passed, %d failed, %d harness error(s); filtered case %s\n' \

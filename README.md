@@ -181,10 +181,15 @@ only negotiation accessors.
 sequential and interleaved sessions, and its native reference count is atomic, so live sessions
 survive `Context.free`. `Context.free` and `Session.free` are idempotent. `Session.new` on a freed
 context throws an `IO.Error` naming `Tls.Server.Session.new` and the release, and a call on a freed
-session throws an `IO.Error` naming the operation (for example `Tls.Server.write`). Concurrent
-`Session.new` calls on one immutable context are permitted by design, but no multithreaded or
-concurrent-lane measurement has been taken; the caller serializes `Context.free` against
-`Session.new`.
+session throws an `IO.Error` naming the operation (for example `Tls.Server.write`). The server
+conformance case `V14-concurrent` measured one immutable context serving four dedicated OS threads
+calling `Session.new` concurrently: each session completed a TLS 1.3 handshake, negotiated `h2`,
+exchanged its own distinct 4096-byte payload byte-for-byte against its own independent OpenSSL
+client process, and closed cleanly, while a sequential seed-0 control on the same context passed in
+the same invocation; observed OS-thread identities were distinct from the main thread and from each
+other, and valgrind reported zero definite and indirect leaks. The caller still serializes
+`Context.free` against `Session.new`, and a `Session` is still used by one caller at a time; the
+measurement makes no claim about other thread counts, performance, or lock freedom.
 
 **Measured limits.** The want-state outcomes — `handshake` `wantOutput`, `read` `wantWrite`,
 `write` `wantRead`/`wantWrite`, and `shutdown` `wantRead`/`wantWrite` — are defined by the shared
@@ -200,11 +205,14 @@ nix develop "path:$PWD" -c bash tests/server/run.sh
 ```
 
 Filter with `--case <id>` (an unknown case exits 2); `--valgrind` checks zero definite and indirect
-leaks. The runner generates fresh credentials, compiles the independent OpenSSL 3.5 client
-`fixtures/server/peer.c`, and runs the driver `Tls/Test/ServerMain.lean`, which owns the loopback
-socket and pumps `Tls.Server` over it. Peer cases use `127.0.0.1`; `V13-import` starts no peer,
+leaks, including `V14-concurrent`. The runner generates fresh credentials, compiles the independent
+OpenSSL 3.5 client `fixtures/server/peer.c`, and runs the driver `Tls/Test/ServerMain.lean`, which
+owns the loopback socket and pumps `Tls.Server` over it. Peer cases use `127.0.0.1`; `V14-concurrent`
+runs four dedicated OS-thread workers in the driver, starts a sequential control peer and four
+independent worker peers over loopback, and checks the driver's thread-evidence file. `--case
+V14-concurrent` (optionally with `--valgrind`) runs that case alone. `V13-import` starts no peer,
 listener, or loopback socket and instead inspects the library modules and compiles
-`tests/server/ImportCheck.lean`. Scenario IDs V1–V13 are recorded in `AGENTS.md`, and per-case
+`tests/server/ImportCheck.lean`. Scenario IDs V1–V14 are recorded in `AGENTS.md`, and per-case
 assertions live in `tests/server/server.contract.md`.
 
 ## Record-free TLS 1.3 handshake session
