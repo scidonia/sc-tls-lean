@@ -10,15 +10,18 @@
   cannot be built, run the same commands with the toolchain `lean-toolchain` names and say which
   of the two ran.
 - `nix develop "path:$PWD" -c lake build` builds the `Tls` library, which is the default target. The library
-  target is the root module `Tls` plus the modules it imports (`Tls.Config`, `Tls.Session`, `Tls.Handshake`)
-  and the explicitly listed `Tls.Policy`; `Tls/Test/Main.lean` and everything under `tests/` are outside
-  that target. An executable is built on demand, by name (`nix develop "path:$PWD" -c lake build tls-contract`
-  or `nix develop "path:$PWD" -c lake exe tls-contract`), and its module is compiled only then.
+  target is the root module `Tls` plus the modules it imports (`Tls.Config`, `Tls.Session`, `Tls.Handshake`,
+  `Tls.Server`) and the explicitly listed `Tls.Policy`; `Tls/Test/Main.lean`, `Tls/Test/ServerMain.lean`, and
+  everything under `tests/` are outside that target. An executable is built on demand, by name (for example
+  `nix develop "path:$PWD" -c lake build tls-contract`, `nix develop "path:$PWD" -c lake exe tls-contract`,
+  or `nix develop "path:$PWD" -c lake build tls-server-contract`), and its module is compiled only then.
 - `lake build` is compilation evidence: the package loads and its Lean modules elaborate. It is
   not evidence that a session, a handshake, or a peer exchange behaves as claimed, and it
   exercises no OpenSSL call. The scenario shell scripts below require the `tls-contract` executable
   at `.lake/build/bin/tls-contract`; build it first with
   `nix develop "path:$PWD" -c lake build tls-contract` (or let `lake exe tls-contract` build and run it).
+  The server runner requires `tls-server-contract` at `.lake/build/bin/tls-server-contract`; build it
+  first with `nix develop "path:$PWD" -c lake build tls-server-contract`.
 - The commands that produce the evidence are:
   - `nix develop "path:$PWD" -c lake exe tls-contract` — S1. A bare invocation runs `tests/suite/run.sh` and
     exits with its status.
@@ -111,6 +114,30 @@
   - `nix develop "path:$PWD" -c bash tests/bridge/run.sh --valgrind` — the bridge run under memcheck plus the
     64-exchange leak loop.
   - `nix develop "path:$PWD" -c lake env lean tests/policy/Check.lean` — P1, the policy transition control.
+  - `nix develop "path:$PWD" -c lake build tls-server-contract` — builds the on-demand server conformance
+    executable at `.lake/build/bin/tls-server-contract`; its module `Tls.Test.ServerMain` and the OpenSSL
+    bridge compile only then.
+  - `nix develop "path:$PWD" -c bash tests/server/run.sh` — V1–V13, the server-mode record session
+    conformance cases. Build `tls-server-contract` first; an absent executable is a harness error (exit 2).
+    The runner generates fresh credentials under a temporary directory, compiles the independent OpenSSL 3.5
+    client peer `fixtures/server/peer.c`, and runs one driver invocation per case over `127.0.0.1` loopback;
+    the driver carrier `Tls/Test/ServerMain.lean` owns the socket while the library imports no socket or
+    concurrency runtime.
+  - `nix develop "path:$PWD" -c bash tests/server/run.sh --case V4-records` — one named server case with
+    its peer. `--case` accepts only a shipped V ID; an unknown name exits 2.
+  - `nix develop "path:$PWD" -c bash tests/server/run.sh --valgrind` — every server case under memcheck,
+    requiring zero definite and indirect leaks over create, refusal, use, and free paths.
+  - `nix develop "path:$PWD" -c bash tests/server/run.sh --case V12-reuse --valgrind` — V12-reuse under
+    memcheck: context reuse, interleaved sessions, a live session after `Context.free`, and idempotent frees
+    report zero definite and indirect leaks.
+  - `nix develop "path:$PWD" -c bash tests/server/run.sh --case V1-setup-path --valgrind` — V1-setup-path
+    under memcheck: every setup refusal and complete-pair and no-client-auth control report zero definite
+    and indirect leaks.
+  - `nix develop "path:$PWD" -c lake env lean tests/server/ImportCheck.lean` — V13-import focused import
+    check: compiles a module that imports only `Tls.Handshake` and uses its public types, proving
+    `Tls.Handshake` is usable without `Tls.Server`. The runner's V13-import case also searches the library
+    modules for `Std.Async` and `LeanIn` with an affirmative control on `Tls/Test/ServerMain.lean`.
+  - `nix develop "path:$PWD" -c bash -c 'lake build tls-contract && { test ! -f tests/server/run.sh || { lake build tls-server-contract && bash tests/server/run.sh; }; } && bash tests/suite/run.sh && bash tests/bridge/run.sh && bash tests/handshake/run.sh && lake env lean tests/policy/Check.lean'` — the full gate with the server suite included, building the client and server conformance executables on demand before running every suite and the policy check.
 
 ## Scenario IDs
 
@@ -292,6 +319,155 @@
 - `H9` and `H17` are not shipped scenario IDs; the client peer-absent extension-0x39 branch is covered by
   `H30`.
 
+### Server conformance (V1–V13)
+
+`tests/server/server.contract.md` records the actor, boundary, given/when/then, and relational bindings for
+each case. Every case except `V13-import` runs over `127.0.0.1` against the independent OpenSSL client
+`fixtures/server/peer.c`; `V13-import` inspects the library sources and compiles
+`tests/server/ImportCheck.lean`. The driver `Tls/Test/ServerMain.lean` owns the loopback socket while the
+library modules own no socket and import no concurrency runtime.
+
+- `V1-setup-path` — `Context.new` refuses an empty or NUL-carrying server certificate path, key path, or
+  `caFile`; a supplied `caFile` with `requireClientCert = false`; an empty, comma-carrying, NUL-carrying, or
+  over-255-byte ALPN entry; and an empty ALPN list under `.require`, each as `.error (.refused .setup none)`.
+  A byte-counting peer connection observes zero bytes on every refusal; the complete-pair no-client-auth
+  control and the loadable-CA client-auth control complete with ALPN `h2` and a clean close.
+- `V1-cert-load` — an absent, unreadable, or malformed server certificate file is refused
+  `.error .serverCertificate` with a zero-byte peer report; the complete-pair control completes with ALPN
+  `h2` and a clean close.
+- `V1-key-load` — an absent, unreadable, or malformed server private-key file is refused
+  `.error .serverKey` with a zero-byte peer report; the complete-pair control completes with ALPN `h2` and
+  a clean close.
+- `V1-key-check` — a valid server certificate paired with a different valid private key is refused
+  `.error .serverKeyCheck` with a zero-byte peer report; the matching-pair control completes with ALPN `h2`
+  and a clean close.
+- `V1-trust` — with `requireClientCert = true`, an absent `caFile` path is refused
+  `.error (.refused .setup none)`, a present unloadable `caFile` as `.error (.refused .caFile none)`, and no
+  `caFile` with no usable platform store as `.error (.refused .setup none)`, each on a zero-byte connection;
+  the loadable-CA client-auth control completes with `selectedAlpn = some "h2"` and `peerSubject?` equal to
+  the configured trusted client certificate's RFC 2253 subject, and the `requireClientCert = false`
+  no-client-auth control starts on the no-store host without probing the platform store and closes cleanly.
+- `V2-preference` — server preference order selects the first configured protocol offered by the client
+  across `h2,http/1.1`, `http/1.1,h2`, and `spdy/3,h2,http/1.1` with opposite client ordering; `selectedAlpn`
+  and the peer's negotiated ALPN agree with that first configured entry.
+- `V2-no-common` — a client offering only an unlisted protocol under `.require` is refused
+  `.error .noCommonAlpn (some 120)`; the peer observes fatal alert 120 and `selectedAlpn` is `none`; the
+  common-protocol control completes with `h2`.
+- `V2-allow-none` — a `.allowNone` server with ALPN `h2` and a client omitting ALPN completes with
+  `selectedAlpn = none` and no peer ALPN; an empty `alpn` list under `.allowNone` also accepts absent ALPN
+  with `none` but refuses any offered protocol as `.error .noCommonAlpn (some 120)` with peer alert 120; the
+  control completes with `h2`.
+- `V2-require-missing` — a client omitting the ALPN extension under `.require` is refused
+  `.error .noCommonAlpn (some 120)` before any ServerHello, with drained output exactly `15030300020278`
+  and peer alert 120; the control offering `h2` completes.
+- `V2-present-empty` — raw ClientHello probes with a present-but-empty ALPN extension (zero-length data or
+  `00 00` `ProtocolNameList`) are refused `.error (.refused .handshake (some 50))` under `.allowNone` and
+  `.error .noCommonAlpn (some 120)` under `.require`, with the drained alert record `15030300020278` on the
+  `.require` rows and the peer observing alert 50 or 120 accordingly; the valid ALPN control completes.
+- `V2-malformed` — a raw ClientHello probe with malformed `00 01 00` ALPN list is refused
+  `.error (.refused .handshake (some 50))` under both policies with peer alert 50; the control completes with
+  `h2`.
+- `V3-trusted` — with `requireClientCert = true` and a trusted CA, the handshake completes, `selectedAlpn` is
+  `some "h2"`, and `peerSubject?` equals the configured client certificate's RFC 2253 subject
+  (`O=Trusted,CN=client`); both accessors are `none` before completion, and the peer verifies the server
+  subject `CN=localhost` and closes cleanly.
+- `V3-missing` — a client presenting no certificate is refused `.error .peerCertificateRequired (some 116)`
+  with peer alert 116 and `peerSubject?` and `selectedAlpn` `none`; the same-config trusted control completes
+  with the trusted subject.
+- `V3-untrusted` — a client certificate from an untrusted CA is refused
+  `.error .peerCertificateUntrusted (some 48)` with peer alert 48 and `peerSubject?` `none`; the trusted
+  control completes with the trusted subject.
+- `V3-expired` — an expired client certificate is refused `.error .peerCertificateExpired (some 45)` with
+  peer alert 45 and `peerSubject?` `none`; the trusted control completes with the trusted subject.
+- `V3-not-yet-valid` — a not-yet-valid client certificate is refused
+  `.error .peerCertificateExpired (some 42)` with peer alert 42 and `peerSubject?` `none`; the trusted
+  control completes with the trusted subject.
+- `V3-tampered` — a client certificate with one flipped DER signature byte is refused
+  `.error .peerCertificateInvalid (some 51)` with peer alert 51 and `peerSubject?` `none`, after draining
+  the whole OpenSSL error queue; the untampered control completes with the trusted subject.
+- `V3-malformed` — a client certificate carrying an unsupported critical extension is refused
+  `.error .peerCertificateInvalid alert` whose alert code equals the independent peer's observed fatal alert
+  for the same refusal (`46` on OpenSSL 3.5.8) and `peerSubject?` is `none`; the trusted control completes
+  with the trusted subject.
+- `V4-records` — after handshake completion and drain of the final flight, a 40,000-byte deterministic
+  payload is read in bound chunks of 100, 1,000, and 16,384 bytes (a short read occurs), written back with
+  short write counts resumed at `offset + count` until all 40,000 bytes are accepted, and the peer reports
+  exact echo match and a clean close; no output is left undrained.
+- `V5-chunked` — handshake and record ciphertext read in 1-, 2-, and 3-byte chunks with `takeOutput` drained
+  after every call completes the handshake and exchanges the exact 512-byte payload and a clean close; a
+  same-run whole-feed control produces equal completion and received payload.
+- `V6-close` — with peer plaintext buffered, `shutdown` reports `queued` and queues a `close_notify`; the
+  read after local shutdown returns the buffered `peer-data`, the next read reaches `.ok .eof`, and the peer
+  reports `sent_shutdown=1` and `received_shutdown=1`.
+- `V6-write-after-shutdown` — after the first `shutdown`, writes at offset zero and at the end offset return
+  `.error .writeAfterShutdown`, while `takeOutput` is empty after them and `feed`, `read`, and retried
+  `shutdown` continue; the peer reports exactly the pre-shutdown `before` payload and a clean close.
+- `V6-truncated` — a peer that ends the transport without `close_notify` yields
+  `.error (.refused .truncated alert)` after delivering `peer-data`, never `.ok .eof`, with peer report
+  `sent_shutdown=0`, `received_shutdown=0`, and `stream=abrupt`; a same-invocation clean-close control
+  connection under the same context and read detector reaches `.ok .eof` with the server's `close_notify`
+  queued and peer report `sent_shutdown=1`, `received_shutdown=1`, `stream=closed`, and `alert=0`.
+- `V6-shutdown-incomplete` — `shutdown` before any handshake progress reports `refused` and queues no output
+  while the connection observes zero server bytes; the completed-handshake control reports `queued` and
+  closes cleanly.
+- `V6-write-after-peer-close` — after reading the peer's `close_notify` as `.ok .eof`, a write before local
+  `shutdown` is accepted with a positive count and delivered as exactly `late-write`; a write after local
+  `shutdown` returns `.error .writeAfterShutdown`, and the peer reports `received_shutdown=1`.
+- `V7-keyupdate` — incoming not-requested and update-requested KeyUpdates, alone and with application data,
+  are handled transparently by `read` (returning data or `wantRead`, never an error and never `failure?`
+  output); the answer to an update-requested KeyUpdate appears with the next server write, not on `read` or
+  `shutdown` (which queues only the 24-byte `close_notify`); `handshake` does not consume a post-handshake
+  KeyUpdate, and `Tls.Server.Error` has no `keyUpdate` constructor.
+- `V8-tickets` — one context across two independent connections with a client session cache and message
+  callback yields ALPN `h2`, clean closes, affirmative ServerHello/Finished observations, zero
+  NewSessionTicket messages and zero new-session callbacks on both connections, and `resumed=0` on the
+  second connection; after each completed handshake the independent peer attempts renegotiation
+  (`SSL_renegotiate` and a second handshake) and observes `renegotiate_result=0`, `renegotiate_pending=0`,
+  second-handshake success, and zero sent ClientHello or handshake messages while the server still reports
+  `complete` with empty output and no renegotiation exchange bytes.
+- `V9-tls12` — a TLS 1.2-only client is refused `.error (.refused .protocolVersion (some 70))` with peer
+  alert 70 and `selectedAlpn = none`; the TLS 1.3 control completes with `h2`.
+- `V9-malformed-hello` — raw ClientHello probes with a short one-byte body, an empty body, and a real
+  ClientHello missing `signature_algorithms` are each refused `.error (.refused cause alert)` with cause
+  `handshake` or `record` and an alert code equal to the peer-observed alert (measured 50, 50, and 109 on
+  OpenSSL 3.5.8); `selectedAlpn` and `peerSubject?` are `none`, and the valid TLS 1.3 control completes with
+  `h2`.
+- `V10-accessors` — `selectedAlpn` and `peerSubject?` are `none` before completion; after an allowed
+  non-mTLS completion `selectedAlpn` is `some "h2"` and `peerSubject?` is `none`; `failure?` is `none` while
+  idle, with plaintext buffered (which remains readable), after orderly close, after abrupt truncation, after
+  a malformed record, and after KeyUpdate; on a client-encrypted fatal alert of description 80, `failure?`
+  returns and repeats `some (.refused .record (some 80))` and the following `read` replays the same typed
+  refusal; on a refused handshake both accessors are `none`.
+- `V11-released` — after `free`, every session operation other than `free` throws an `IO.Error` naming the
+  exact `Tls.Server.<operation>` and the release; a second `Session.free` and `Context.free` do nothing;
+  `Session.new` on the released context throws an `IO.Error` naming `Tls.Server.Session.new` and the release;
+  freeing sessions after refusal, completion, clean close, and abrupt close is safe.
+- `V12-reuse` — one context serves two sequential sessions and two interleaved sessions; freeing one
+  interleaved session and then the context leaves the surviving session usable for `read`, `write`, and
+  clean `shutdown`; repeated `Context.free` and `Session.free` are idempotent; `Session.new` on the freed
+  context throws the canonical `IO.Error`; the case passes under `--valgrind` with zero definite and
+  indirect leaks over the create, refusal, use, and free paths.
+- `V13-import` — the server library modules `Tls.lean`, `Tls/Config.lean`, `Tls/Session.lean`,
+  `Tls/Handshake.lean`, `Tls/Server.lean`, and `Tls/Policy.lean` contain no `Std.Async` or `LeanIn`, with
+  the same search detecting `Std.Async` in the `Tls/Test/ServerMain.lean` carrier as an affirmative control;
+  `Tls/Handshake.lean` imports only `Tls.Config`; and
+  `nix develop "path:$PWD" -c lake env lean tests/server/ImportCheck.lean` compiles a module importing only
+  `Tls.Handshake` and using its public types, proving `Tls.Handshake` is usable without `Tls.Server`.
+
+The server alert codes and verification observations recorded in the cases are the measured OpenSSL 3.5.8
+baseline; the bridge classifies through the documented predicates (certificate absence or ERR 199,
+verify-result groups, ERR `unexpected_eof`, ERR `protocol is shutdown`, captured alert descriptions), so
+supported OpenSSL 3.5+ releases may change numeric details without changing the contract. No multi-threaded
+or concurrent-lane measurement of a shared context was taken; one `Context` is immutable after creation and
+atomically reference-counted, concurrent `Session.new` calls are permitted, and the caller serializes
+`Context.free` against `Session.new`.
+
+Out-of-scope items for this cut are documented in `docs/server-session.md`: there is no server `abandon`;
+no TLS 1.2 or earlier server session; no session tickets, resumption, 0-RTT, or post-handshake
+authentication; no SNI-based selection or reporting, multiple certificates, or OCSP/CRL/certificate-status
+configuration; and no negotiated cipher-suite or protocol-version accessors (`selectedAlpn` and
+`peerSubject?` are the only negotiated/verified accessors).
+
 ## Behavior
 
 - Native bridge behavior is established only by executed controls run against real peers: a peer
@@ -325,6 +501,64 @@
 - The standalone fail-closed control runner was dropped, and FC1–FC4 are not shipped. The stderr
   family lacked an affirmative control for its `C5 ok` suppression detector; the cleanup family
   did not affirm path absence while the path was still present.
+- `Tls.Server` is TLS 1.3 only: its context fixes minimum and maximum protocol version to TLS 1.3, a
+  TLS 1.2 or earlier ClientHello is refused `.refused .protocolVersion (some 70)` with peer alert 70, and
+  no older version negotiates.
+- The server session is runtime-free: `Tls.Server` and its `Context` and `Session` perform no I/O, open no
+  socket, wait on no transport, call no Lean callback, and import no `Std.Async` or `LeanIn`; the caller
+  owns the transport and moves ciphertext with `feed` and `takeOutput`. The conformance driver
+  `Tls/Test/ServerMain.lean` is outside the library target and owns the loopback carrier socket.
+- A `Context` is immutable after `Context.new` returns and is loaded once at listener startup; its
+  configuration is never mutated by a session, and no per-session state is stored on the context. One
+  `Context` may serve sequential and interleaved sessions and concurrent `Session.new` calls; each
+  `Session` owns an independent `SSL` object and its own reference to the atomically refcounted native
+  context, so live sessions remain usable after `Context.free`, and repeated `Context.free` and
+  `Session.free` are idempotent. The caller serializes `Context.free` against `Session.new`; no
+  multithreaded or concurrent-lane measurement of a shared context was taken.
+- Context validation is the single refusal point and happens before any handshake byte can exist:
+  configuration shape and text checks run before any native call, and the native load then reports
+  certificate load, key load and key/certificate match, trust-store load only when client-certificate
+  verification is required, and ALPN encoding in that order; an allocation failure is
+  `.refused .allocation none`. A `caFile` supplied while `requireClientCert = false` is refused as unused,
+  and a host with no usable trust store still starts a non-mTLS server.
+- Client-certificate verification is fail-closed when `requireClientCert = true`, against the platform trust
+  store plus optional `caFile`: a missing certificate is `.peerCertificateRequired` (detected by certificate
+  absence or ERR 199, not `verify_result`), untrusted chains are `.peerCertificateUntrusted`, expired and
+  not-yet-valid are `.peerCertificateExpired`, and tampered or otherwise invalid verification is
+  `.peerCertificateInvalid`, each with the associated alert from the captured outbound alert or the peer's
+  fatal alert and a drained OpenSSL error queue. `peerSubject?` returns the RFC 2253 UTF-8 subject of a
+  verified client certificate only, and `none` before completion, without mTLS, on any refusal, or for any
+  unverified certificate.
+- ALPN selection uses server preference: the first configured protocol the client offers is selected and
+  reported by `selectedAlpn` only for a completed handshake with a valid configured UTF-8 protocol. An
+  unmatched offer refuses `.noCommonAlpn (some 120)` with peer alert 120; a client omitting ALPN under
+  `.allowNone` completes with `selectedAlpn = none`; under `.require` an absent or present-but-empty ALPN
+  extension is refused `.noCommonAlpn (some 120)` before any ServerHello with raw alert `15030300020278`; a
+  present-but-empty or malformed ALPN extension under `.allowNone` is refused
+  `.refused .handshake (some 50)`. An empty `alpn` list is a setup refusal under `.require` and valid under
+  `.allowNone`, where an offered protocol is refused alert 120 and an absent ALPN completes with `none`.
+- `Session.shutdown` starts write-half closure: the first call closes the write half and every later `write`
+  returns `.error .writeAfterShutdown`, including at an end offset; `queued` is the only outcome that places
+  a `close_notify` in `takeOutput`, while `refused` queues none (for example before handshake completion),
+  and reads, `feed`, `takeOutput`, and retried `shutdown` continue after local shutdown. Only the peer's
+  `close_notify` yields `.ok .eof`; a transport that ends after `inputEof` without one yields
+  `.error (.refused .truncated alert)` using OpenSSL's unexpected-EOF classification rather than a zero
+  return alone, and is never reported as a clean close. Writes after receiving the peer's `close_notify` but
+  before local `shutdown` are still accepted.
+- Incoming TLS 1.3 KeyUpdate is transparent: `Tls.Server.Error` has no `keyUpdate` constructor, `read`
+  consumes not-requested and update-requested KeyUpdates (returning application data when present and
+  `wantRead` otherwise) without `failure?`, an answer to an update-requested KeyUpdate is queued with the next
+  server `write` rather than on `read` or `shutdown`, and a completed `handshake` does not consume a
+  post-handshake KeyUpdate. NewSessionTicket and session resumption are suppressed (zero tickets, session
+  cache off, no resumption), renegotiation is disabled, and no post-handshake CertificateRequest is issued;
+  the independent peer's renegotiation and ticket/resumption attempt confirms this.
+- The server conformance command is `nix develop "path:$PWD" -c lake build tls-server-contract` followed by
+  `nix develop "path:$PWD" -c bash tests/server/run.sh`; its independent peer `fixtures/server/peer.c` is a
+  separate OpenSSL 3.5 client process sharing no code with the bridge, credentials are generated under a
+  temporary directory, and traffic is loopback `127.0.0.1` only. The measured alert, verify-result, and
+  record observations are the OpenSSL 3.5.8 baseline, while the contract is the classification predicates
+  across the supported OpenSSL 3.5+ range; no multi-threaded context sharing, SNI selection, 0-RTT, or
+  TLS 1.2 server behavior is measured or provided.
 - When a scenario exists, its file lives in this repository under `tests/`, and the command that
   runs it is recorded here with the scenario's ID. An executable check drives a public executable,
   names the actor and the boundary, and asserts its own outcome. It uses peers it starts itself or

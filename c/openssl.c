@@ -59,10 +59,22 @@
   truncated stream instead of an orderly close, so a cut connection cannot be presented to the caller as a clean
   end.
 
+  The server record session section (`sctls_srv_*`) is the server-side peer of the record-stream session. A
+  validated immutable context (`sctls_srv_ctx_new` / `sctls_srv_ctx_free`) carries one `SSL_CTX` over the OpenSSL
+  server method with TLS 1.3 as both minimum and maximum, an optional fail-closed client-certificate verification
+  mode, an ALPN preference list and no-ALPN policy, and an atomically reference-counted wrapper that sessions
+  retain until their own release. Each session (`sctls_srv_new` and the session entry points) owns one `SSL`
+  object over two memory BIOs in the accept state, reads and writes application plaintext, and reports clean
+  `close_notify` versus truncation, write-half shutdown, and the verified client subject in RFC 2253 form. A
+  per-SSL alert state box attached through one process-global `SSL_get_ex_new_index` slot lets the info callback
+  record the last outbound alert and last inbound fatal peer alert without sharing state between sessions. Server
+  refusals use the `Tls.Server.Error` tags below; the existing client and handshake tags are unchanged.
+
   A handle is not thread-safe and is not shared: one caller serializes every call on one handle, and may drive
-  one direction at a time. `sctls_new` and `sctls_hs_new` are the only producers of a handle, and `sctls_free`
-  and `sctls_hs_free` are the only places that release one. Every allocation is released on every path,
-  including every setup failure.
+  one direction at a time. `sctls_new`, `sctls_hs_new`, and `sctls_srv_new` are the only producers of a handle,
+  and `sctls_free`, `sctls_hs_free`, and `sctls_srv_free` are the only places that release one; a server context
+  handle is produced by `sctls_srv_ctx_new` and released by `sctls_srv_ctx_free`. Every allocation is released on
+  every path, including every setup failure.
 
   ## The Lean value interface
 
@@ -111,6 +123,27 @@
     wantWrite               2     no close_notify was queued; retry after draining output
     refused                 3     no close_notify will be produced by this session
 
+    Tls.Server.Error        tag   meaning
+    refused(error, alert)   0     shared Tls.Error classification plus associated alert; heap constructor with
+                                  one Option UInt8 object field and one scalar Tls.Error tag byte
+    serverCertificate       1     server certificate file could not be loaded (boxed nullary constructor)
+    serverKey               2     server private-key file could not be loaded (boxed nullary constructor)
+    serverKeyCheck          3     server private key does not match the server certificate (boxed nullary)
+    noCommonAlpn(alert)     4     no acceptable ALPN protocol; heap constructor with one Option UInt8 field
+    peerCertificateRequired 5     required client certificate absent (alert field)
+    peerCertificateUntrusted 6    client chain did not verify to a trusted anchor (alert field)
+    peerCertificateInvalid  7     client certificate malformed or otherwise invalid (alert field)
+    peerCertificateExpired  8     client certificate expired or not yet valid (alert field)
+    writeAfterShutdown      9     write attempted after write-half shutdown began (boxed nullary constructor)
+
+    AlpnPolicy              tag   meaning
+    allowNone               0     a client offering no ALPN extension completes with no selection
+    require                 1     an ALPN protocol must be negotiated
+
+    Tls.Server entry points: sctls_srv_ctx_new, sctls_srv_ctx_free, sctls_srv_new, sctls_srv_handshake,
+    sctls_srv_feed, sctls_srv_input_eof, sctls_srv_take_output, sctls_srv_read, sctls_srv_write,
+    sctls_srv_shutdown, sctls_srv_selected_alpn, sctls_srv_peer_subject, sctls_srv_failure, sctls_srv_free.
+
 A shutdown outcome reports what OpenSSL actually queued, not what the caller hoped for. A session that has not
 completed its handshake refuses a shutdown, and so does one whose protocol state is in the middle of another
 operation; in both cases the caller must report an abrupt end rather than a clean close. A transport that has
@@ -124,6 +157,7 @@ clean.
 #include <openssl/ssl.h>
 #include <openssl/x509err.h>
 #include <openssl/x509v3.h>
+#include <openssl/x509_vfy.h>
 #include <arpa/inet.h>
 #include <errno.h>
 #include <stdint.h>
@@ -156,6 +190,25 @@ enum {
   SCTLS_ERROR_CLIENT_KEY = 10,
   SCTLS_ERROR_CLIENT_KEY_CHECK = 11,
   SCTLS_ERROR_CLIENT_IDENTITY_REQUIRED = 12
+};
+
+/* Constructor tags for `Tls.Server.Error`, in the order documented above, and for `AlpnPolicy`. */
+enum {
+  SCTLS_SRV_ERROR_REFUSED = 0,
+  SCTLS_SRV_ERROR_SERVER_CERTIFICATE = 1,
+  SCTLS_SRV_ERROR_SERVER_KEY = 2,
+  SCTLS_SRV_ERROR_SERVER_KEY_CHECK = 3,
+  SCTLS_SRV_ERROR_NO_COMMON_ALPN = 4,
+  SCTLS_SRV_ERROR_PEER_CERTIFICATE_REQUIRED = 5,
+  SCTLS_SRV_ERROR_PEER_CERTIFICATE_UNTRUSTED = 6,
+  SCTLS_SRV_ERROR_PEER_CERTIFICATE_INVALID = 7,
+  SCTLS_SRV_ERROR_PEER_CERTIFICATE_EXPIRED = 8,
+  SCTLS_SRV_ERROR_WRITE_AFTER_SHUTDOWN = 9
+};
+
+enum {
+  SCTLS_SRV_ALPN_ALLOW_NONE = 0,
+  SCTLS_SRV_ALPN_REQUIRE = 1
 };
 
 /* Constructor tags for the `Tls.Handshake.Error` carrier. `refused` carries a `Tls.Error` tag as a scalar
@@ -329,7 +382,13 @@ typedef struct {
   int unexpected_eof;    /* the peer's stream ended without a close_notify */
   int identity_required; /* the TLS 1.3 certificate_required alert is present */
   int alert;             /* a fatal alert the peer sent is present */
+  unsigned char alert_code; /* the peer alert description when `alert` is set */
   int peer_certificate_missing; /* a server saw the client send no certificate */
+  int no_application_protocol;  /* no ALPN protocol was acceptable */
+  int callback_failed;          /* a handshake callback refused the ClientHello */
+  int certificate_verify_failed; /* the peer certificate failed verification */
+  int certificate_error;        /* a certificate parse or encoding error is present */
+  int protocol_shutdown;        /* a write reached a shut-down protocol */
 } sctls_error_facts;
 
 /* Whether one OpenSSL reason names a protocol-version refusal. The list is the version-related subset OpenSSL
@@ -364,8 +423,10 @@ static int sctls_reason_is_version(int reason) {
 /* Drain the error queue, recording the facts the classification needs. OpenSSL's queue is per-thread and holds
    only the errors of the failed call, because each entry point clears it first. */
 static sctls_error_facts sctls_read_error_facts(void) {
-  sctls_error_facts facts = {1, 0, 0, 0, 0, 0};
+  sctls_error_facts facts = {0};
+  facts.empty = 1;
   for (unsigned long error = ERR_get_error(); error != 0; error = ERR_get_error()) {
+    int lib = ERR_GET_LIB(error);
     int reason = ERR_GET_REASON(error);
     facts.empty = 0;
     if (sctls_reason_is_version(reason)) {
@@ -374,9 +435,10 @@ static sctls_error_facts sctls_read_error_facts(void) {
 #ifdef SSL_AD_REASON_OFFSET
     /* A fatal alert the peer sent is queued as an SSL-library error whose reason is `SSL_AD_REASON_OFFSET`
        plus the alert description; close_notify (description 0) is accepted as the end of the stream instead. */
-    if (ERR_GET_LIB(error) == ERR_LIB_SSL && reason > SSL_AD_REASON_OFFSET
+    if (lib == ERR_LIB_SSL && reason > SSL_AD_REASON_OFFSET
         && reason <= SSL_AD_REASON_OFFSET + 255) {
       facts.alert = 1;
+      facts.alert_code = (unsigned char)(reason - SSL_AD_REASON_OFFSET);
     }
 #endif
 #ifdef SSL_R_UNEXPECTED_EOF_WHILE_READING
@@ -394,6 +456,29 @@ static sctls_error_facts sctls_read_error_facts(void) {
       facts.peer_certificate_missing = 1;
     }
 #endif
+#ifdef SSL_R_NO_APPLICATION_PROTOCOL
+    if (reason == SSL_R_NO_APPLICATION_PROTOCOL) {
+      facts.no_application_protocol = 1;
+    }
+#endif
+#ifdef SSL_R_CALLBACK_FAILED
+    if (reason == SSL_R_CALLBACK_FAILED) {
+      facts.callback_failed = 1;
+    }
+#endif
+#ifdef SSL_R_CERTIFICATE_VERIFY_FAILED
+    if (reason == SSL_R_CERTIFICATE_VERIFY_FAILED) {
+      facts.certificate_verify_failed = 1;
+    }
+#endif
+#ifdef SSL_R_PROTOCOL_IS_SHUTDOWN
+    if (reason == SSL_R_PROTOCOL_IS_SHUTDOWN) {
+      facts.protocol_shutdown = 1;
+    }
+#endif
+    if (lib == ERR_LIB_X509 || lib == ERR_LIB_ASN1) {
+      facts.certificate_error = 1;
+    }
   }
   return facts;
 }
@@ -696,12 +781,12 @@ static int sctls_load_platform_roots(SSL_CTX *ctx) {
   return sctls_dir_list_present(env_dir != NULL ? env_dir : X509_get_default_cert_dir());
 }
 
-/* Load the platform trust store, add the caller's certificate-authority file, and load and check the optional
-   identity pair (the client pair for record-stream and client-role handshake sessions, the server pair for a
-   handshake server). Returns 1 when the context is ready, and 0 with the typed refusal in `*failure_out`
-   otherwise. The exact classification and ordering are shared by the record-stream and handshake sessions. */
-static int sctls_load_credentials(SSL_CTX *ctx, const char *ca_file, const char *cert_file,
-                                  const char *key_file, unsigned *failure_out) {
+/* Load the platform trust store and add the caller's optional certificate-authority file. Returns 1 when the
+   store is usable, and 0 with the typed refusal in `*failure_out` otherwise: `allocation` when probing a
+   trust-directory entry cannot allocate, `setup` when the platform store has no anchor and no file was supplied
+   or the named file does not exist, and `caFile` when a supplied file exists but cannot be read or loaded. This
+   is the trust policy shared by the record-stream, handshake, and server sessions. */
+static int sctls_load_trust_store(SSL_CTX *ctx, const char *ca_file, unsigned *failure_out) {
   /* The platform roots are the default anchor, including the distribution-bundle fallback above. A caller's file
      is added to that store, so it extends the platform roots and is the only anchor when the host has none; with
      neither, the session has nothing to verify against and is refused before the handshake instead of failing
@@ -729,6 +814,18 @@ static int sctls_load_credentials(SSL_CTX *ctx, const char *ca_file, const char 
     }
   } else if (!defaults_loaded) {
     *failure_out = SCTLS_ERROR_SETUP;
+    return 0;
+  }
+  return 1;
+}
+
+/* Load the platform trust store, add the caller's certificate-authority file, and load and check the optional
+   identity pair (the client pair for record-stream and client-role handshake sessions, the server pair for a
+   handshake server). Returns 1 when the context is ready, and 0 with the typed refusal in `*failure_out`
+   otherwise. The exact classification and ordering are shared by the record-stream and handshake sessions. */
+static int sctls_load_credentials(SSL_CTX *ctx, const char *ca_file, const char *cert_file,
+                                  const char *key_file, unsigned *failure_out) {
+  if (!sctls_load_trust_store(ctx, ca_file, failure_out)) {
     return 0;
   }
 
@@ -2377,6 +2474,972 @@ LEAN_EXPORT lean_object *sctls_hs_free(size_t handle) {
     free(session->alpn_offer);
     free(session->local_ext);
     free(session->peer_ext_data);
+    free(session);
+  }
+  return sctls_io_unit();
+}
+
+/*! ## Server record-stream sessions
+
+One server context is a validated, immutable `SSL_CTX` over `TLS_server_method()` with TLS 1.3 as both its
+minimum and maximum version. Its wrapper is atomically reference-counted: the context handle holds one reference,
+each session acquires another in `sctls_srv_new`, and the wrapper's `SSL_CTX` is disposed only when the last
+holder releases it. Each session is one `SSL` object over two memory BIOs in the accept state with its own
+per-`SSL` alert state attached through one process-global `SSL_get_ex_new_index` slot. A session produces no
+handshake bytes, queue no output, and performs no I/O when created; it is driven by the caller with
+`handshake`, `feed`, `inputEof`, `takeOutput`, `read`, `write`, and `shutdown`.
+
+Server refusals use `Tls.Server.Error`: `refused` carries a shared `Tls.Error` tag and the associated alert,
+`serverCertificate`, `serverKey`, and `serverKeyCheck` are the nullary server-identity refusals, the ALPN and
+client-certificate constructors carry the associated alert, and `writeAfterShutdown` is the nullary write
+refusal. The associated alert is the last outbound alert the session attempted to send (captured by the info
+callback), or, when the session sent none and a peer-stated fatal alert caused the refusal, the peer's fatal
+alert description; otherwise the field is `none`. */
+
+typedef struct {
+  SSL_CTX *ctx;
+  unsigned char *alpn_wire;
+  size_t alpn_length;
+  unsigned alpn_policy;
+  int require_client_cert;
+  int refs;
+} sctls_srv_ctx;
+
+typedef struct {
+  int outbound_seen;
+  unsigned char outbound_alert;
+  int inbound_seen;
+  unsigned char inbound_alert;
+} sctls_srv_alert_state;
+
+typedef struct {
+  SSL *ssl;
+  sctls_srv_ctx *ctx;
+  sctls_srv_alert_state *alert;
+  int complete;
+  int failure_recorded;
+  int failure_peer_alert;
+  unsigned failure_srv_tag;
+  unsigned failure_tls_tag;
+  int failure_alert_seen;
+  unsigned char failure_alert;
+} sctls_srv_session;
+
+typedef struct {
+  unsigned srv_tag;
+  unsigned tls_tag;
+  int alert_seen;
+  unsigned char alert;
+} sctls_srv_error_info;
+
+/* One process-global `SSL_get_ex_new_index` slot for per-`SSL` alert state. Initialization is lazy and atomic;
+   a lost race creates an unused index and adopts the winner's. */
+static int sctls_srv_alert_index = -1;
+
+static int sctls_srv_alert_index_ensure(void) {
+  int index = __atomic_load_n(&sctls_srv_alert_index, __ATOMIC_ACQUIRE);
+  if (index >= 0) {
+    return index;
+  }
+  index = SSL_get_ex_new_index(0, NULL, NULL, NULL, NULL);
+  if (index < 0) {
+    return -1;
+  }
+  int expected = -1;
+  if (!__atomic_compare_exchange_n(&sctls_srv_alert_index, &expected, index, 0,
+                                   __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+    return expected;
+  }
+  return index;
+}
+
+/* The info callback resolves per-`SSL` state through `SSL_get_ex_data`, never through a context-global variable,
+   so sessions sharing one context stay isolated. Outbound alerts are recorded as the last write alert; inbound
+   alerts are recorded only when the peer's alert is fatal. */
+static void sctls_srv_info_callback(const SSL *ssl, int where, int ret) {
+  if ((where & SSL_CB_ALERT) == 0 || ssl == NULL) {
+    return;
+  }
+  int index = __atomic_load_n(&sctls_srv_alert_index, __ATOMIC_ACQUIRE);
+  if (index < 0) {
+    return;
+  }
+  sctls_srv_alert_state *state = (sctls_srv_alert_state *)SSL_get_ex_data(ssl, index);
+  if (state == NULL) {
+    return;
+  }
+  unsigned char description = (unsigned char)(ret & 0xff);
+  unsigned int level = (unsigned int)((ret >> 8) & 0xff);
+  if ((where & SSL_CB_WRITE) != 0) {
+    state->outbound_seen = 1;
+    state->outbound_alert = description;
+  } else if ((where & SSL_CB_READ) != 0 && level == SSL3_AL_FATAL) {
+    state->inbound_seen = 1;
+    state->inbound_alert = description;
+  }
+}
+
+/* `Option UInt8` for an alert: `none` as boxed tag 0, `some` as a heap constructor carrying a boxed alert. */
+static lean_object *sctls_srv_mk_option_alert(int alert_seen, unsigned char alert) {
+  if (!alert_seen) {
+    return lean_box(0);
+  }
+  lean_object *some = lean_alloc_ctor(1, 1, 0);
+  lean_ctor_set(some, 0, lean_box((size_t)alert));
+  return some;
+}
+
+/* One `Tls.Server.Error` value. `refused` is a heap constructor with one `Option UInt8` object field and one
+   scalar `Tls.Error` tag byte at offset `sizeof(void*)`; tags 4-8 are heap constructors with one alert field;
+   tags 1, 2, 3, and 9 are boxed nullary constructor indices. */
+static lean_object *sctls_srv_mk_error(unsigned srv_tag, unsigned tls_tag, int alert_seen,
+                                       unsigned char alert) {
+  switch (srv_tag) {
+  case SCTLS_SRV_ERROR_REFUSED: {
+    lean_object *error = lean_alloc_ctor(SCTLS_SRV_ERROR_REFUSED, 1, 1);
+    lean_ctor_set(error, 0, sctls_srv_mk_option_alert(alert_seen, alert));
+    lean_ctor_set_uint8(error, sizeof(void *) * 1, (uint8_t)tls_tag);
+    return error;
+  }
+  case SCTLS_SRV_ERROR_NO_COMMON_ALPN:
+  case SCTLS_SRV_ERROR_PEER_CERTIFICATE_REQUIRED:
+  case SCTLS_SRV_ERROR_PEER_CERTIFICATE_UNTRUSTED:
+  case SCTLS_SRV_ERROR_PEER_CERTIFICATE_INVALID:
+  case SCTLS_SRV_ERROR_PEER_CERTIFICATE_EXPIRED: {
+    lean_object *error = lean_alloc_ctor(srv_tag, 1, 0);
+    lean_ctor_set(error, 0, sctls_srv_mk_option_alert(alert_seen, alert));
+    return error;
+  }
+  default:
+    return lean_box(srv_tag);
+  }
+}
+
+static lean_object *sctls_srv_io_error(unsigned srv_tag, unsigned tls_tag, int alert_seen,
+                                       unsigned char alert) {
+  lean_object *except = lean_alloc_ctor(0, 1, 0);
+  lean_ctor_set(except, 0, sctls_srv_mk_error(srv_tag, tls_tag, alert_seen, alert));
+  return lean_io_result_mk_ok(except);
+}
+
+static lean_object *sctls_srv_io_refused(unsigned tls_tag, int alert_seen, unsigned char alert) {
+  return sctls_srv_io_error(SCTLS_SRV_ERROR_REFUSED, tls_tag, alert_seen, alert);
+}
+
+static lean_object *sctls_srv_io_direct_error(unsigned srv_tag) {
+  lean_object *except = lean_alloc_ctor(0, 1, 0);
+  lean_ctor_set(except, 0, lean_box(srv_tag));
+  return lean_io_result_mk_ok(except);
+}
+
+static lean_object *sctls_srv_io_ok(lean_object *value) {
+  return lean_io_result_mk_ok(sctls_mk_except_ok(value));
+}
+
+static lean_object *sctls_srv_io_unit_result(void) {
+  return sctls_srv_io_ok(lean_box(0));
+}
+
+static lean_object *sctls_srv_io_error_info(const sctls_srv_error_info *info) {
+  return sctls_srv_io_error(info->srv_tag, info->tls_tag, info->alert_seen, info->alert);
+}
+
+static lean_object *sctls_srv_mk_option_error_info(const sctls_srv_error_info *info) {
+  lean_object *some = lean_alloc_ctor(1, 1, 0);
+  lean_ctor_set(some, 0, sctls_srv_mk_error(info->srv_tag, info->tls_tag, info->alert_seen,
+                                            info->alert));
+  return some;
+}
+
+/* Whether a server ALPN CSV can be encoded as a wire preference list: empty is valid, and every token must be
+   nonempty, at most 255 bytes, and free of an embedded NUL. */
+static int sctls_srv_alpn_csv_valid(const char *csv, size_t csv_length) {
+  if (csv_length == 0) {
+    return 1;
+  }
+  if (csv_length >= UINT32_MAX || sctls_bytes_have_nul(csv, csv_length)) {
+    return 0;
+  }
+  size_t start = 0;
+  for (size_t cursor = 0; cursor <= csv_length; cursor++) {
+    if (cursor == csv_length || csv[cursor] == ',') {
+      size_t token = cursor - start;
+      if (token == 0 || token > 255) {
+        return 0;
+      }
+      start = cursor + 1;
+    }
+  }
+  return 1;
+}
+
+static void sctls_srv_ctx_retain(sctls_srv_ctx *ctx) {
+  __atomic_add_fetch(&ctx->refs, 1, __ATOMIC_RELAXED);
+}
+
+static void sctls_srv_ctx_release(sctls_srv_ctx *ctx) {
+  if (ctx == NULL) {
+    return;
+  }
+  if (__atomic_sub_fetch(&ctx->refs, 1, __ATOMIC_ACQ_REL) == 0) {
+    if (ctx->ctx != NULL) {
+      SSL_CTX_free(ctx->ctx);
+    }
+    free(ctx->alpn_wire);
+    free(ctx);
+  }
+}
+
+/* The ALPN select callback uses server preference order: the first configured protocol the client offered is
+   selected, and no overlap is a fatal no_application_protocol alert. It is installed even for an empty server
+   list under the allow-none policy, so any offered protocol still fails with alert 120. */
+static int sctls_srv_alpn_select_cb(SSL *ssl, const unsigned char **out, unsigned char *outlen,
+                                    const unsigned char *in, unsigned int inlen, void *arg) {
+  (void)ssl;
+  sctls_srv_ctx *ctx = arg;
+  const unsigned char *server = ctx->alpn_wire;
+  size_t server_length = ctx->alpn_length;
+  size_t server_offset = 0;
+  while (server != NULL && server_offset < server_length) {
+    size_t server_token = server[server_offset];
+    server_offset += 1;
+    if (server_token == 0 || server_token > server_length - server_offset) {
+      break;
+    }
+    size_t client_offset = 0;
+    while (client_offset < (size_t)inlen) {
+      size_t client_token = in[client_offset];
+      client_offset += 1;
+      if (client_token == 0 || client_token > (size_t)inlen - client_offset) {
+        break;
+      }
+      if (client_token == server_token
+          && memcmp(server + server_offset, in + client_offset, server_token) == 0) {
+        *out = in + client_offset;
+        *outlen = (unsigned char)server_token;
+        return SSL_TLSEXT_ERR_OK;
+      }
+      client_offset += client_token;
+    }
+    server_offset += server_token;
+  }
+  return SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+/* The ClientHello callback enforces the no-ALPN policy under `require`: an absent extension, a zero-length
+   extension, and an empty protocol list (`00 00`) are refused before ServerHello with alert 120. Under
+   `allowNone` it accepts, leaving absent ALPN to complete with no selection and a present-but-empty encoding to
+   OpenSSL's extension decoder (alert 50). */
+static int sctls_srv_client_hello_cb(SSL *ssl, int *al, void *arg) {
+  sctls_srv_ctx *ctx = arg;
+  if (ctx->alpn_policy != SCTLS_SRV_ALPN_REQUIRE) {
+    return SSL_CLIENT_HELLO_SUCCESS;
+  }
+  const unsigned char *extension = NULL;
+  size_t extension_length = 0;
+  int present = SSL_client_hello_get0_ext(
+      ssl, TLSEXT_TYPE_application_layer_protocol_negotiation, &extension, &extension_length);
+  int empty = !present || extension_length == 0
+              || (extension_length == 2 && extension != NULL && extension[0] == 0
+                  && extension[1] == 0);
+  if (empty) {
+    if (al != NULL) {
+      *al = SSL_AD_NO_APPLICATION_PROTOCOL;
+    }
+    return SSL_CLIENT_HELLO_ERROR;
+  }
+  return SSL_CLIENT_HELLO_SUCCESS;
+}
+
+/* The associated alert: the last outbound alert the session sent; otherwise, when the refusal was caused by a
+   peer-stated fatal alert, the peer's fatal alert description; otherwise none. */
+static int sctls_srv_select_alert(sctls_srv_session *session, int peer_caused,
+                                  const sctls_error_facts *facts, unsigned char *alert_out) {
+  if (session->alert != NULL && session->alert->outbound_seen) {
+    *alert_out = session->alert->outbound_alert;
+    return 1;
+  }
+  if (peer_caused) {
+    if (session->alert != NULL && session->alert->inbound_seen) {
+      *alert_out = session->alert->inbound_alert;
+      return 1;
+    }
+    if (facts != NULL && facts->alert) {
+      *alert_out = facts->alert_code;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Map a non-OK client-certificate verification result to its refusal constructor: 10/9 expired or not yet
+   valid, the untrusted set 18/19/20/21/24/27/28 as untrusted, and anything else as invalid. */
+static unsigned sctls_srv_verify_failure_tag(long verify) {
+  switch (verify) {
+  case X509_V_ERR_CERT_HAS_EXPIRED:
+  case X509_V_ERR_CERT_NOT_YET_VALID:
+    return SCTLS_SRV_ERROR_PEER_CERTIFICATE_EXPIRED;
+  case X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT:
+  case X509_V_ERR_SELF_SIGNED_CERT_IN_CHAIN:
+  case X509_V_ERR_UNABLE_TO_GET_ISSUER_CERT_LOCALLY:
+  case X509_V_ERR_UNABLE_TO_VERIFY_LEAF_SIGNATURE:
+  case X509_V_ERR_INVALID_CA:
+  case X509_V_ERR_CERT_UNTRUSTED:
+  case X509_V_ERR_CERT_REJECTED:
+    return SCTLS_SRV_ERROR_PEER_CERTIFICATE_UNTRUSTED;
+  default:
+    return SCTLS_SRV_ERROR_PEER_CERTIFICATE_INVALID;
+  }
+}
+
+static sctls_srv_error_info sctls_srv_classify_handshake_failure(sctls_srv_session *session,
+                                                                 int ssl_error,
+                                                                 const sctls_error_facts *facts,
+                                                                 long verify,
+                                                                 int peer_cert_present) {
+  sctls_srv_error_info info = {SCTLS_SRV_ERROR_REFUSED, SCTLS_ERROR_HANDSHAKE, 0, 0};
+  int peer_caused = facts->alert || (session->alert != NULL && session->alert->inbound_seen);
+  int outbound_no_protocol = session->alert != NULL && session->alert->outbound_seen
+                             && session->alert->outbound_alert == SSL_AD_NO_APPLICATION_PROTOCOL;
+  if (facts->no_application_protocol || facts->callback_failed || outbound_no_protocol) {
+    info.srv_tag = SCTLS_SRV_ERROR_NO_COMMON_ALPN;
+  } else if (session->ctx->require_client_cert) {
+    int missing = facts->peer_certificate_missing
+                  || (!peer_cert_present && session->alert != NULL
+                      && session->alert->outbound_seen
+                      && session->alert->outbound_alert == SSL_AD_CERTIFICATE_REQUIRED);
+    if (missing) {
+      info.srv_tag = SCTLS_SRV_ERROR_PEER_CERTIFICATE_REQUIRED;
+    } else if (verify != X509_V_OK) {
+      info.srv_tag = sctls_srv_verify_failure_tag(verify);
+    } else if (facts->certificate_verify_failed || facts->certificate_error) {
+      info.srv_tag = SCTLS_SRV_ERROR_PEER_CERTIFICATE_INVALID;
+    }
+  }
+  if (info.srv_tag == SCTLS_SRV_ERROR_REFUSED) {
+    if (facts->version) {
+      info.tls_tag = SCTLS_ERROR_PROTOCOL_VERSION;
+    } else if (facts->unexpected_eof || (ssl_error == SSL_ERROR_SYSCALL && facts->empty)) {
+      info.tls_tag = SCTLS_ERROR_TRUNCATED;
+    } else {
+      info.tls_tag = SCTLS_ERROR_HANDSHAKE;
+    }
+  }
+  info.alert_seen = sctls_srv_select_alert(session, peer_caused, facts, &info.alert);
+  return info;
+}
+
+static void sctls_srv_cache_failure(sctls_srv_session *session, const sctls_srv_error_info *info,
+                                    int peer_alert) {
+  if (!session->failure_recorded) {
+    session->failure_recorded = 1;
+    session->failure_peer_alert = peer_alert;
+    session->failure_srv_tag = info->srv_tag;
+    session->failure_tls_tag = info->tls_tag;
+    session->failure_alert_seen = info->alert_seen;
+    session->failure_alert = info->alert;
+  }
+}
+
+static sctls_srv_error_info sctls_srv_cached_error(const sctls_srv_session *session) {
+  sctls_srv_error_info info = {session->failure_srv_tag, session->failure_tls_tag,
+                               session->failure_alert_seen, session->failure_alert};
+  return info;
+}
+
+/*! ## Create one server context
+
+Validates the configuration shape and text first (empty or NUL server paths, empty or NUL CA path, a CA path
+supplied without client-certificate verification, invalid or empty ALPN entries, and an empty ALPN list under
+`require`), then loads the certificate, the private key and key/certificate match, the trust store only when
+client-certificate verification is required, the ALPN wire preference list, and finally the reference-counted
+wrapper. Every refusal releases everything allocated on the way out. */
+LEAN_EXPORT lean_object *sctls_srv_ctx_new(b_lean_obj_arg server_cert_obj,
+                                           b_lean_obj_arg server_key_obj, b_lean_obj_arg ca_obj,
+                                           uint8_t require_client_cert, b_lean_obj_arg alpn_obj,
+                                           uint8_t alpn_policy) {
+  size_t server_cert_length = lean_string_size(server_cert_obj) - 1;
+  const char *server_cert_file = lean_string_cstr(server_cert_obj);
+  size_t server_key_length = lean_string_size(server_key_obj) - 1;
+  const char *server_key_file = lean_string_cstr(server_key_obj);
+  size_t ca_length = 0;
+  const char *ca_file = sctls_option_string(ca_obj, &ca_length);
+  size_t alpn_csv_length = lean_string_size(alpn_obj) - 1;
+  const char *alpn_csv = lean_string_cstr(alpn_obj);
+  int require = require_client_cert != 0;
+
+  SSL_CTX *ctx = NULL;
+  unsigned char *alpn_wire = NULL;
+  size_t alpn_wire_length = 0;
+  sctls_srv_ctx *wrapper = NULL;
+  unsigned srv_tag = SCTLS_SRV_ERROR_REFUSED;
+  unsigned failure_tls = SCTLS_ERROR_ALLOCATION;
+
+  ERR_clear_error();
+
+  if (server_cert_length == 0 || sctls_bytes_have_nul(server_cert_file, server_cert_length)
+      || server_key_length == 0 || sctls_bytes_have_nul(server_key_file, server_key_length)
+      || (ca_file != NULL
+          && (ca_length == 0 || sctls_bytes_have_nul(ca_file, ca_length) || !require))
+      || alpn_policy > SCTLS_SRV_ALPN_REQUIRE
+      || (alpn_policy == SCTLS_SRV_ALPN_REQUIRE && alpn_csv_length == 0)
+      || !sctls_srv_alpn_csv_valid(alpn_csv, alpn_csv_length)) {
+    failure_tls = SCTLS_ERROR_SETUP;
+    goto fail;
+  }
+
+  ctx = SSL_CTX_new(TLS_server_method());
+  if (ctx == NULL) {
+    failure_tls = SCTLS_ERROR_ALLOCATION;
+    goto fail;
+  }
+  if (SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) != 1
+      || SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) != 1) {
+    failure_tls = SCTLS_ERROR_SETUP;
+    goto fail;
+  }
+  SSL_CTX_set_verify(ctx,
+                     require ? (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT)
+                             : SSL_VERIFY_NONE,
+                     NULL);
+  SSL_CTX_set_options(ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_TICKET);
+  (void)SSL_CTX_set_num_tickets(ctx, 0);
+  SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
+  SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+
+  if (SSL_CTX_use_certificate_chain_file(ctx, server_cert_file) != 1) {
+    srv_tag = SCTLS_SRV_ERROR_SERVER_CERTIFICATE;
+    goto fail;
+  }
+  if (SSL_CTX_use_PrivateKey_file(ctx, server_key_file, SSL_FILETYPE_PEM) != 1) {
+    srv_tag = sctls_key_load_mismatch() ? SCTLS_SRV_ERROR_SERVER_KEY_CHECK
+                                        : SCTLS_SRV_ERROR_SERVER_KEY;
+    goto fail;
+  }
+  if (SSL_CTX_check_private_key(ctx) != 1) {
+    srv_tag = SCTLS_SRV_ERROR_SERVER_KEY_CHECK;
+    goto fail;
+  }
+
+  if (require) {
+    unsigned trust_failure = SCTLS_ERROR_ALLOCATION;
+    if (!sctls_load_trust_store(ctx, ca_file, &trust_failure)) {
+      failure_tls = trust_failure;
+      goto fail;
+    }
+  }
+
+  switch (sctls_alpn_wire(alpn_csv, alpn_csv_length, &alpn_wire, &alpn_wire_length)) {
+  case 1:
+    break;
+  case 0:
+    failure_tls = SCTLS_ERROR_SETUP;
+    goto fail;
+  default:
+    failure_tls = SCTLS_ERROR_ALLOCATION;
+    goto fail;
+  }
+
+  if (sctls_srv_alert_index_ensure() < 0) {
+    failure_tls = SCTLS_ERROR_ALLOCATION;
+    goto fail;
+  }
+
+  wrapper = calloc(1, sizeof *wrapper);
+  if (wrapper == NULL) {
+    failure_tls = SCTLS_ERROR_ALLOCATION;
+    goto fail;
+  }
+  wrapper->ctx = ctx;
+  wrapper->alpn_wire = alpn_wire;
+  wrapper->alpn_length = alpn_wire_length;
+  wrapper->alpn_policy = (unsigned)alpn_policy;
+  wrapper->require_client_cert = require;
+  wrapper->refs = 1;
+
+  SSL_CTX_set_info_callback(ctx, sctls_srv_info_callback);
+  SSL_CTX_set_alpn_select_cb(ctx, sctls_srv_alpn_select_cb, wrapper);
+  SSL_CTX_set_client_hello_cb(ctx, sctls_srv_client_hello_cb, wrapper);
+  ERR_clear_error();
+  return sctls_srv_io_ok(lean_box_usize((size_t)wrapper));
+
+fail:
+  free(alpn_wire);
+  if (ctx != NULL) {
+    SSL_CTX_free(ctx);
+  }
+  ERR_clear_error();
+  if (srv_tag != SCTLS_SRV_ERROR_REFUSED) {
+    return sctls_srv_io_direct_error(srv_tag);
+  }
+  return sctls_srv_io_refused(failure_tls, 0, 0);
+}
+
+/*! ## Release the caller's context reference */
+
+LEAN_EXPORT lean_object *sctls_srv_ctx_free(size_t handle) {
+  sctls_srv_ctx *ctx = (sctls_srv_ctx *)handle;
+  if (ctx != NULL) {
+    sctls_srv_ctx_release(ctx);
+  }
+  return sctls_io_unit();
+}
+
+/*! ## Create one server session
+
+Allocates one `SSL` over two memory BIOs in the accept state, attaches the per-`SSL` alert state, and acquires
+its own reference to the context wrapper. It produces no handshake byte, queues no output, and performs no I/O.
+*/
+LEAN_EXPORT lean_object *sctls_srv_new(size_t ctx_handle) {
+  sctls_srv_ctx *ctx = (sctls_srv_ctx *)ctx_handle;
+  SSL *ssl = NULL;
+  sctls_srv_alert_state *alert = NULL;
+  sctls_srv_session *session = NULL;
+  ERR_clear_error();
+  if (ctx == NULL) {
+    return sctls_srv_io_refused(SCTLS_ERROR_ALLOCATION, 0, 0);
+  }
+  int index = sctls_srv_alert_index_ensure();
+  if (index < 0) {
+    return sctls_srv_io_refused(SCTLS_ERROR_ALLOCATION, 0, 0);
+  }
+  sctls_srv_ctx_retain(ctx);
+  ssl = SSL_new(ctx->ctx);
+  if (ssl == NULL) {
+    goto fail;
+  }
+  BIO *read_bio = BIO_new(BIO_s_mem());
+  BIO *write_bio = BIO_new(BIO_s_mem());
+  if (read_bio == NULL || write_bio == NULL) {
+    BIO_free(read_bio);
+    BIO_free(write_bio);
+    goto fail;
+  }
+  BIO_set_mem_eof_return(read_bio, -1);
+  SSL_set_bio(ssl, read_bio, write_bio);
+  SSL_set_accept_state(ssl);
+  alert = calloc(1, sizeof *alert);
+  session = calloc(1, sizeof *session);
+  if (alert == NULL || session == NULL) {
+    goto fail;
+  }
+  if (SSL_set_ex_data(ssl, index, alert) != 1) {
+    goto fail;
+  }
+  session->ssl = ssl;
+  session->ctx = ctx;
+  session->alert = alert;
+  session->complete = 0;
+  session->failure_recorded = 0;
+  session->failure_peer_alert = 0;
+  session->failure_srv_tag = SCTLS_SRV_ERROR_REFUSED;
+  session->failure_tls_tag = SCTLS_ERROR_RECORD;
+  session->failure_alert_seen = 0;
+  session->failure_alert = 0;
+  ERR_clear_error();
+  return sctls_srv_io_ok(lean_box_usize((size_t)session));
+
+fail:
+  if (ssl != NULL) {
+    SSL_free(ssl);
+  }
+  free(alert);
+  free(session);
+  sctls_srv_ctx_release(ctx);
+  ERR_clear_error();
+  return sctls_srv_io_refused(SCTLS_ERROR_ALLOCATION, 0, 0);
+}
+
+/* Validate an accepted server handshake: the ALPN policy and any required client-certificate verification must
+   have passed before completion is reported. */
+static lean_object *sctls_srv_complete_handshake(sctls_srv_session *session) {
+  sctls_srv_ctx *ctx = session->ctx;
+  const unsigned char *selected = NULL;
+  unsigned int selected_length = 0;
+  SSL_get0_alpn_selected(session->ssl, &selected, &selected_length);
+  if (ctx->alpn_policy == SCTLS_SRV_ALPN_REQUIRE) {
+    if (selected_length == 0
+        || !sctls_alpn_selection_valid(ctx->alpn_wire, ctx->alpn_length, selected,
+                                       (size_t)selected_length)) {
+      sctls_srv_error_info info = {SCTLS_SRV_ERROR_NO_COMMON_ALPN, 0, 0, 0};
+      info.alert_seen = sctls_srv_select_alert(session, 0, NULL, &info.alert);
+      return sctls_srv_io_error_info(&info);
+    }
+  } else if (selected_length > 0
+             && !sctls_alpn_selection_valid(ctx->alpn_wire, ctx->alpn_length, selected,
+                                            (size_t)selected_length)) {
+    sctls_srv_error_info info = {SCTLS_SRV_ERROR_REFUSED, SCTLS_ERROR_HANDSHAKE, 0, 0};
+    info.alert_seen = sctls_srv_select_alert(session, 0, NULL, &info.alert);
+    return sctls_srv_io_error_info(&info);
+  }
+  if (ctx->require_client_cert) {
+    X509 *peer = SSL_get1_peer_certificate(session->ssl);
+    int present = peer != NULL;
+    if (peer != NULL) {
+      X509_free(peer);
+    }
+    long verify = SSL_get_verify_result(session->ssl);
+    if (!present || verify != X509_V_OK) {
+      sctls_srv_error_info info = {SCTLS_SRV_ERROR_REFUSED, SCTLS_ERROR_HANDSHAKE, 0, 0};
+      if (!present) {
+        info.srv_tag = SCTLS_SRV_ERROR_PEER_CERTIFICATE_REQUIRED;
+      } else {
+        info.srv_tag = sctls_srv_verify_failure_tag(verify);
+      }
+      info.alert_seen = sctls_srv_select_alert(session, 0, NULL, &info.alert);
+      return sctls_srv_io_error_info(&info);
+    }
+  }
+  session->complete = 1;
+  ERR_clear_error();
+  return sctls_srv_io_ok(sctls_box_enum(SCTLS_HANDSHAKE_COMPLETE));
+}
+
+/*! ## Advance the server handshake
+
+Reports `complete` only after OpenSSL accepted the server handshake, the configured ALPN policy passed, and any
+required client-certificate verification passed; a refusal carries the typed server error and associated alert.
+A completed session reports `complete` again without producing bytes. */
+LEAN_EXPORT lean_object *sctls_srv_handshake(size_t handle) {
+  sctls_srv_session *session = (sctls_srv_session *)handle;
+  if (session->complete) {
+    return sctls_srv_io_ok(sctls_box_enum(SCTLS_HANDSHAKE_COMPLETE));
+  }
+  ERR_clear_error();
+  int result = SSL_do_handshake(session->ssl);
+  if (result == 1) {
+    return sctls_srv_complete_handshake(session);
+  }
+  int error = SSL_get_error(session->ssl, result);
+  if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_CLIENT_HELLO_CB
+      || error == SSL_ERROR_WANT_X509_LOOKUP || error == SSL_ERROR_WANT_RETRY_VERIFY) {
+    ERR_clear_error();
+    return sctls_srv_io_ok(sctls_box_enum(SCTLS_HANDSHAKE_WANT_INPUT));
+  }
+  if (error == SSL_ERROR_WANT_WRITE) {
+    ERR_clear_error();
+    return sctls_srv_io_ok(sctls_box_enum(SCTLS_HANDSHAKE_WANT_OUTPUT));
+  }
+  X509 *peer = SSL_get1_peer_certificate(session->ssl);
+  int peer_cert_present = peer != NULL;
+  if (peer != NULL) {
+    X509_free(peer);
+  }
+  long verify = SSL_get_verify_result(session->ssl);
+  sctls_error_facts facts = sctls_read_error_facts();
+  sctls_srv_error_info info = sctls_srv_classify_handshake_failure(
+      session, error, &facts, verify, peer_cert_present);
+  return sctls_srv_io_error_info(&info);
+}
+
+/*! ## Hand received ciphertext to the session */
+
+LEAN_EXPORT lean_object *sctls_srv_feed(size_t handle, b_lean_obj_arg bytes) {
+  sctls_srv_session *session = (sctls_srv_session *)handle;
+  size_t length = lean_sarray_size(bytes);
+  const unsigned char *data = lean_sarray_cptr(bytes);
+  size_t offset = 0;
+  BIO *read_bio = SSL_get_rbio(session->ssl);
+  ERR_clear_error();
+  while (offset < length) {
+    size_t chunk = length - offset;
+    if (chunk > SCTLS_IO_LIMIT) {
+      chunk = SCTLS_IO_LIMIT;
+    }
+    int count = BIO_write(read_bio, data + offset, (int)chunk);
+    if (count <= 0) {
+      ERR_clear_error();
+      return sctls_srv_io_refused(SCTLS_ERROR_ALLOCATION, 0, 0);
+    }
+    offset += (size_t)count;
+  }
+  return sctls_srv_io_unit_result();
+}
+
+/*! ## Report that the transport has ended */
+
+LEAN_EXPORT lean_object *sctls_srv_input_eof(size_t handle) {
+  sctls_srv_session *session = (sctls_srv_session *)handle;
+  BIO *read_bio = SSL_get_rbio(session->ssl);
+  if (read_bio != NULL) {
+    BIO_set_mem_eof_return(read_bio, 0);
+  }
+  return sctls_io_unit();
+}
+
+/*! ## Ciphertext the session wants sent, in order */
+
+LEAN_EXPORT lean_object *sctls_srv_take_output(size_t handle) {
+  sctls_srv_session *session = (sctls_srv_session *)handle;
+  BIO *write_bio = SSL_get_wbio(session->ssl);
+  size_t pending = (size_t)BIO_ctrl_pending(write_bio);
+  lean_object *array = lean_alloc_sarray(1, pending, pending);
+  size_t written = 0;
+  while (written < pending) {
+    size_t chunk = pending - written;
+    if (chunk > SCTLS_IO_LIMIT) {
+      chunk = SCTLS_IO_LIMIT;
+    }
+    int count = BIO_read(write_bio, lean_sarray_cptr(array) + written, (int)chunk);
+    if (count <= 0) {
+      break;
+    }
+    written += (size_t)count;
+  }
+  if (written == pending) {
+    return sctls_io_ok(array);
+  }
+  lean_object *trimmed = sctls_mk_byte_array(lean_sarray_cptr(array), written);
+  lean_dec(array);
+  return sctls_io_ok(trimmed);
+}
+
+/*! ## Read plaintext without blocking
+
+A cached terminal failure from `sctls_srv_failure` is replayed before reading again. A peer `close_notify` is
+the only end accepted as `eof` (ZERO_RETURN with RECEIVED_SHUTDOWN); a transport end without one is `truncated`,
+and a peer fatal alert or malformed record is `record` with the associated alert. */
+LEAN_EXPORT lean_object *sctls_srv_read(size_t handle, size_t size) {
+  sctls_srv_session *session = (sctls_srv_session *)handle;
+  if (size == 0) {
+    return sctls_srv_io_ok(sctls_mk_ctor(SCTLS_READ_WANT_READ));
+  }
+  if (size > SCTLS_IO_LIMIT) {
+    size = SCTLS_IO_LIMIT;
+  }
+  if (session->failure_recorded) {
+    sctls_srv_error_info info = sctls_srv_cached_error(session);
+    return sctls_srv_io_error_info(&info);
+  }
+  unsigned char *buffer = malloc(size);
+  if (buffer == NULL) {
+    return sctls_srv_io_refused(SCTLS_ERROR_ALLOCATION, 0, 0);
+  }
+  ERR_clear_error();
+  int count = SSL_read(session->ssl, buffer, (int)size);
+  if (count > 0) {
+    lean_object *bytes = sctls_mk_byte_array(buffer, (size_t)count);
+    free(buffer);
+    return sctls_srv_io_ok(sctls_mk_read_data(bytes));
+  }
+  free(buffer);
+  int error = SSL_get_error(session->ssl, count);
+  if (error == SSL_ERROR_WANT_READ) {
+    ERR_clear_error();
+    return sctls_srv_io_ok(sctls_mk_ctor(SCTLS_READ_WANT_READ));
+  }
+  if (error == SSL_ERROR_WANT_WRITE) {
+    ERR_clear_error();
+    return sctls_srv_io_ok(sctls_mk_ctor(SCTLS_READ_WANT_WRITE));
+  }
+  int received_shutdown = (SSL_get_shutdown(session->ssl) & SSL_RECEIVED_SHUTDOWN) != 0;
+  sctls_error_facts facts = sctls_read_error_facts();
+  if (received_shutdown && (error == SSL_ERROR_ZERO_RETURN || error == SSL_ERROR_SYSCALL)) {
+    return sctls_srv_io_ok(sctls_mk_ctor(SCTLS_READ_EOF));
+  }
+  int inbound = session->alert != NULL && session->alert->inbound_seen;
+  int peer_alert = facts.alert || inbound;
+  sctls_srv_error_info info = {SCTLS_SRV_ERROR_REFUSED, SCTLS_ERROR_RECORD, 0, 0};
+  if (peer_alert) {
+    info.tls_tag = SCTLS_ERROR_RECORD;
+  } else if (facts.unexpected_eof || (error == SSL_ERROR_SYSCALL && facts.empty)) {
+    info.tls_tag = SCTLS_ERROR_TRUNCATED;
+  }
+  info.alert_seen = sctls_srv_select_alert(session, peer_alert, &facts, &info.alert);
+  sctls_srv_cache_failure(session, &info, peer_alert);
+  return sctls_srv_io_error_info(&info);
+}
+
+/*! ## Observe a terminal TLS refusal without consuming input
+
+A fatal peer alert is reported as `.refused .record` with the inbound peer alert as the associated alert, and the
+classification is stored so the following read replays it. Buffered plaintext, an idle session, an orderly close,
+an abrupt end, a malformed record, and a KeyUpdate report none; a non-alert terminal break is stored for replay
+and read reports it. */
+LEAN_EXPORT lean_object *sctls_srv_failure(size_t handle) {
+  sctls_srv_session *session = (sctls_srv_session *)handle;
+  if (session->failure_recorded) {
+    if (session->failure_peer_alert) {
+      sctls_srv_error_info info = sctls_srv_cached_error(session);
+      return sctls_io_ok(sctls_srv_mk_option_error_info(&info));
+    }
+    return sctls_io_ok(sctls_mk_ctor(0));
+  }
+  ERR_clear_error();
+  unsigned char byte = 0;
+  int count = SSL_peek(session->ssl, &byte, 1);
+  if (count > 0) {
+    ERR_clear_error();
+    return sctls_io_ok(sctls_mk_ctor(0));
+  }
+  int error = SSL_get_error(session->ssl, count);
+  if (error == SSL_ERROR_WANT_READ || error == SSL_ERROR_WANT_WRITE
+      || error == SSL_ERROR_WANT_CLIENT_HELLO_CB || error == SSL_ERROR_WANT_X509_LOOKUP
+      || error == SSL_ERROR_WANT_RETRY_VERIFY) {
+    ERR_clear_error();
+    return sctls_io_ok(sctls_mk_ctor(0));
+  }
+  sctls_error_facts facts = sctls_read_error_facts();
+  int received_shutdown = (SSL_get_shutdown(session->ssl) & SSL_RECEIVED_SHUTDOWN) != 0;
+  int inbound = session->alert != NULL && session->alert->inbound_seen;
+  int peer_alert = facts.alert || inbound;
+  if (peer_alert) {
+    unsigned char alert_code = facts.alert_code;
+    if (inbound) {
+      alert_code = session->alert->inbound_alert;
+    }
+    sctls_srv_error_info info = {SCTLS_SRV_ERROR_REFUSED, SCTLS_ERROR_RECORD, 1, alert_code};
+    sctls_srv_cache_failure(session, &info, 1);
+    return sctls_io_ok(sctls_srv_mk_option_error_info(&info));
+  }
+  if (received_shutdown && (error == SSL_ERROR_ZERO_RETURN || error == SSL_ERROR_SYSCALL)) {
+    ERR_clear_error();
+    return sctls_io_ok(sctls_mk_ctor(0));
+  }
+  sctls_srv_error_info info = {SCTLS_SRV_ERROR_REFUSED, SCTLS_ERROR_RECORD, 0, 0};
+  if (facts.unexpected_eof || (error == SSL_ERROR_SYSCALL && facts.empty)) {
+    info.tls_tag = SCTLS_ERROR_TRUNCATED;
+  }
+  info.alert_seen = sctls_srv_select_alert(session, 0, &facts, &info.alert);
+  sctls_srv_cache_failure(session, &info, 0);
+  return sctls_io_ok(sctls_mk_ctor(0));
+}
+
+/*! ## Encrypt from an offset */
+
+LEAN_EXPORT lean_object *sctls_srv_write(size_t handle, b_lean_obj_arg bytes, size_t offset) {
+  sctls_srv_session *session = (sctls_srv_session *)handle;
+  if ((SSL_get_shutdown(session->ssl) & SSL_SENT_SHUTDOWN) != 0) {
+    return sctls_srv_io_direct_error(SCTLS_SRV_ERROR_WRITE_AFTER_SHUTDOWN);
+  }
+  size_t length = lean_sarray_size(bytes);
+  if (offset >= length) {
+    return sctls_srv_io_ok(sctls_mk_write_written(0));
+  }
+  size_t remaining = length - offset;
+  if (remaining > SCTLS_IO_LIMIT) {
+    remaining = SCTLS_IO_LIMIT;
+  }
+  ERR_clear_error();
+  int count = SSL_write(session->ssl, (const void *)(lean_sarray_cptr(bytes) + offset),
+                        (int)remaining);
+  if (count > 0) {
+    return sctls_srv_io_ok(sctls_mk_write_written((size_t)count));
+  }
+  int error = SSL_get_error(session->ssl, count);
+  if (error == SSL_ERROR_WANT_READ) {
+    ERR_clear_error();
+    return sctls_srv_io_ok(sctls_mk_ctor(SCTLS_WRITE_WANT_READ));
+  }
+  if (error == SSL_ERROR_WANT_WRITE) {
+    ERR_clear_error();
+    return sctls_srv_io_ok(sctls_mk_ctor(SCTLS_WRITE_WANT_WRITE));
+  }
+  sctls_error_facts facts = sctls_read_error_facts();
+  if (facts.protocol_shutdown || (SSL_get_shutdown(session->ssl) & SSL_SENT_SHUTDOWN) != 0) {
+    return sctls_srv_io_direct_error(SCTLS_SRV_ERROR_WRITE_AFTER_SHUTDOWN);
+  }
+  int inbound = session->alert != NULL && session->alert->inbound_seen;
+  int peer_alert = facts.alert || inbound;
+  sctls_srv_error_info info = {SCTLS_SRV_ERROR_REFUSED, SCTLS_ERROR_RECORD, 0, 0};
+  info.alert_seen = sctls_srv_select_alert(session, peer_alert, &facts, &info.alert);
+  return sctls_srv_io_error_info(&info);
+}
+
+/*! ## Start the shutdown */
+
+LEAN_EXPORT lean_object *sctls_srv_shutdown(size_t handle) {
+  sctls_srv_session *session = (sctls_srv_session *)handle;
+  ERR_clear_error();
+  int result = SSL_shutdown(session->ssl);
+  if (result >= 0) {
+    ERR_clear_error();
+    return sctls_io_ok(sctls_box_enum(SCTLS_SHUTDOWN_QUEUED));
+  }
+  int error = SSL_get_error(session->ssl, result);
+  if (error == SSL_ERROR_WANT_READ) {
+    ERR_clear_error();
+    return sctls_io_ok(sctls_box_enum(SCTLS_SHUTDOWN_WANT_READ));
+  }
+  if (error == SSL_ERROR_WANT_WRITE) {
+    ERR_clear_error();
+    return sctls_io_ok(sctls_box_enum(SCTLS_SHUTDOWN_WANT_WRITE));
+  }
+  ERR_clear_error();
+  return sctls_io_ok(sctls_box_enum(SCTLS_SHUTDOWN_REFUSED));
+}
+
+/*! ## Report the selected ALPN protocol */
+
+LEAN_EXPORT lean_object *sctls_srv_selected_alpn(size_t handle) {
+  sctls_srv_session *session = (sctls_srv_session *)handle;
+  if (!session->complete) {
+    return sctls_io_ok(sctls_mk_ctor(0));
+  }
+  const unsigned char *protocol = NULL;
+  unsigned int length = 0;
+  SSL_get0_alpn_selected(session->ssl, &protocol, &length);
+  if (length == 0
+      || !sctls_alpn_selection_valid(session->ctx->alpn_wire, session->ctx->alpn_length, protocol,
+                                     (size_t)length)) {
+    return sctls_io_ok(sctls_mk_ctor(0));
+  }
+  lean_object *some = lean_alloc_ctor(1, 1, 0);
+  lean_ctor_set(some, 0, lean_mk_string_from_bytes((const char *)protocol, (size_t)length));
+  return sctls_io_ok(some);
+}
+
+/*! ## Report the verified client subject in RFC 2253 form */
+
+LEAN_EXPORT lean_object *sctls_srv_peer_subject(size_t handle) {
+  sctls_srv_session *session = (sctls_srv_session *)handle;
+  if (!session->complete || !session->ctx->require_client_cert
+      || SSL_get_verify_result(session->ssl) != X509_V_OK) {
+    return sctls_io_ok(sctls_mk_ctor(0));
+  }
+  X509 *peer = SSL_get1_peer_certificate(session->ssl);
+  if (peer == NULL) {
+    return sctls_io_ok(sctls_mk_ctor(0));
+  }
+  X509_NAME *subject = X509_get_subject_name(peer);
+  BIO *memory = BIO_new(BIO_s_mem());
+  if (subject == NULL || memory == NULL) {
+    BIO_free(memory);
+    X509_free(peer);
+    return sctls_io_ok(sctls_mk_ctor(0));
+  }
+  int printed = X509_NAME_print_ex(memory, subject, 0, XN_FLAG_RFC2253);
+  if (printed < 0) {
+    BIO_free(memory);
+    X509_free(peer);
+    return sctls_io_ok(sctls_mk_ctor(0));
+  }
+  char *data = NULL;
+  long size = BIO_get_mem_data(memory, &data);
+  if (size < 0 || data == NULL) {
+    BIO_free(memory);
+    X509_free(peer);
+    return sctls_io_ok(sctls_mk_ctor(0));
+  }
+  lean_object *some = lean_alloc_ctor(1, 1, 0);
+  lean_ctor_set(some, 0, lean_mk_string_from_bytes(data, (size_t)size));
+  BIO_free(memory);
+  X509_free(peer);
+  return sctls_io_ok(some);
+}
+
+/*! ## Release the server session */
+
+LEAN_EXPORT lean_object *sctls_srv_free(size_t handle) {
+  sctls_srv_session *session = (sctls_srv_session *)handle;
+  if (session != NULL) {
+    if (session->ssl != NULL) {
+      SSL_free(session->ssl);
+    }
+    free(session->alert);
+    if (session->ctx != NULL) {
+      sctls_srv_ctx_release(session->ctx);
+    }
     free(session);
   }
   return sctls_io_unit();
