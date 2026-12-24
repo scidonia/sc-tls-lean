@@ -246,8 +246,14 @@ namespace Context
 `.refused .setup none`: an empty or NUL-containing server certificate or key path, an empty or
 NUL-containing CA path, a CA path supplied while `requireClientCert` is false, an ALPN entry that is
 empty, comma-containing, NUL-containing, or longer than 255 UTF-8 bytes, and an empty ALPN list under
-`.require`. The native load then reports certificate, key, key-check, trust-store, and allocation
-refusals in that order before any handshake byte can exist. -/
+`.require`. The native entry repeats those shape/text checks, then allocates `SSL_CTX`, sets the TLS
+1.3 version bounds, verify mode, and context options, loads the certificate, the private key and
+key/certificate match, the trust store only when client-certificate verification is required, and the
+ALPN wire preference list, allocates the alert-state index and context wrapper, and installs the
+info, ALPN-select, and ClientHello callbacks. A failure while allocating any of those objects or the
+ALPN wire buffer is `.refused .allocation none` and can therefore be reported before an input-load
+refusal; a failure setting the TLS 1.3 version bounds is `.refused .setup none`; every refusal
+happens before any handshake byte can exist. -/
 def new (cfg : Config) : IO (Except Error Context) := do
   if cfg.serverCertFile.isEmpty || hasNul cfg.serverCertFile
       || cfg.serverKeyFile.isEmpty || hasNul cfg.serverKeyFile then

@@ -94,11 +94,17 @@ exist, and no `Session` object is created by a refused context.
 
 ### Validation and refusal mapping
 
-Configuration shape and text checks run before any native call, followed by the native context
-load in this fixed order: certificate load, private-key load and key/certificate match, trust-store
-load when client-certificate verification is required, ALPN encoding and callback installation,
-and allocation. When more than one condition is present, the first check in that order is
-reported.
+Configuration shape and text checks run before any native call, and the native entry repeats those
+checks before allocating `SSL_CTX`; an allocation failure can therefore be reported before an
+input-load refusal. The native context build then runs in this fixed order: allocate `SSL_CTX`, set
+the TLS 1.3 version bounds, verify mode, and context options; load the server certificate; load the
+private key and check the key/certificate match; load the trust store when client-certificate
+verification is required; encode the ALPN wire preference list; allocate the alert-state index and
+context wrapper; and install the info, ALPN-select, and ClientHello callbacks. A failure while
+allocating any of those objects or the ALPN wire buffer is `.refused .allocation none` and can
+therefore be reported before an input-load refusal; a failure setting the TLS 1.3 version bounds is
+`.refused .setup none`. When more than one condition is present, the first check reached in that
+order is reported.
 
 | Condition | Refusal |
 | --- | --- |
@@ -113,7 +119,7 @@ reported.
 | `requireClientCert = true`: `caFile` path names no file | `.refused .setup none` |
 | `requireClientCert = true`: `caFile` exists but cannot be read or loaded | `.refused .caFile none` |
 | `requireClientCert = true`: no usable platform store and no `caFile` | `.refused .setup none` |
-| Any native allocation failure, including ALPN wire encoding and trust-directory probing | `.refused .allocation none` |
+| Any native allocation failure, including `SSL_CTX` allocation, ALPN wire encoding, trust-directory probing, alert-state index, and context wrapper | `.refused .allocation none` |
 
 ALPN entries follow the same text rule as `Tls.Config.alpnCsv`: each entry is nonempty and contains
 neither a comma nor a NUL. Because the wire form carries a one-byte protocol length, an entry
@@ -752,30 +758,36 @@ The runner mirrors `tests/handshake/run.sh` conventions:
   No keys are committed to the repository.
 - Compiles `fixtures/server/peer.c` with `${CC:-cc} -O2 -Wall -Wextra -lssl -lcrypto` into the
   temporary directory; a compile failure is a harness error (exit 2).
-- Runs one invocation of the driver per case over 127.0.0.1 loopback. The driver's Lean test carrier
-  owns the loopback socket, accepts the peer connection, and pumps `Tls.Server` with bytes read and
-  written on that socket; the peer is an OpenSSL client process connecting to 127.0.0.1. No public
-  network is used. The driver coordinates listener port and readiness with the runner on a
-  dedicated readiness file, because the result-line checks use stdout and stderr: the runner
-  passes `--ready-file <temporary path>`, the driver binds 127.0.0.1 on an ephemeral port and
-  writes the single newline-terminated line `127.0.0.1:<port>` to that file before waiting for the
-  peer, and the runner waits for a valid port line, then starts the peer with
-  `--connect 127.0.0.1:<port>`.
+- Runs one invocation of the driver per peer case over 127.0.0.1 loopback. The driver's Lean test
+  carrier owns the loopback socket, accepts the peer connection, and pumps `Tls.Server` with bytes
+  read and written on that socket; the peer is an OpenSSL client process connecting to 127.0.0.1.
+  No public network is used. The `V13-import` case is the one exception: it starts no listener or
+  peer, starts no readiness file, and inspects the six library modules `Tls.lean`, `Tls/Config.lean`,
+  `Tls/Session.lean`, `Tls/Handshake.lean`, `Tls/Server.lean`, and `Tls/Policy.lean` for `Std.Async`
+  and `LeanIn` with `Tls/Test/ServerMain.lean` as the affirmative control; it also checks that
+  `Tls/Handshake.lean` imports only `Tls.Config`, and the runner compiles
+  `tests/server/ImportCheck.lean` with `lake env lean`. For peer cases, the driver coordinates
+  listener port and readiness with the runner on a dedicated readiness file, because the result-line
+  checks use stdout and stderr: the runner passes `--ready-file <temporary path>`, the driver binds
+  127.0.0.1 on an ephemeral port and writes the single newline-terminated line `127.0.0.1:<port>`
+  to that file before waiting for the peer, and the runner waits for a valid port line, then starts
+  the peer with `--connect 127.0.0.1:<port>`.
 - Driver result convention matches `tests/handshake/run.sh`'s `invoke_case`: the driver's standard
   output must contain exactly one line, `<case> ok` on exit 0 or `<case> FAIL: <reason>` on exit 1,
-  and its standard error must be empty. After both the driver and the peer finish, the runner
-  applies those checks (stdout line count exactly 1, stderr empty, result line paired with exit
-  status, and exit 2 or a timeout treated as a harness error) and checks the peer's structured
-  `key=value` report lines (negotiated ALPN and cipher, verified server subject, received fatal
-  alert code, clean-close versus abrupt-end report, and any reported application bytes). A driver
-  that exits before writing the readiness line, or writes a malformed port, is a harness error
-  (exit 2).
+  and its standard error must be empty. For peer cases, after both the driver and the peer finish,
+  the runner applies those checks (stdout line count exactly 1, stderr empty, result line paired
+  with exit status, and exit 2 or a timeout treated as a harness error) and checks the peer's
+  structured `key=value` report lines (negotiated ALPN and cipher, verified server subject,
+  received fatal alert code, clean-close versus abrupt-end report, and any reported application
+  bytes). The `V13-import` driver alone emits its one result line and the runner checks
+  `ImportCheck.lean`. A peer-case driver that exits before writing the readiness line, or writes a
+  malformed port, is a harness error (exit 2).
 - Accepts `--case <id>` (an unknown case exits 2) and optional `--valgrind`. With `--valgrind`,
   memcheck runs require zero definite and indirect leaks; memcheck is also applied to free and
   refusal paths. Exit status is 0 when every selected case passed, 1 when any selected case failed,
   and 2 when the harness could not run.
-- Prints one verdict per case and a summary with the case count; uses only ephemeral loopback
-  ports and commits no generated files or keys.
+- Prints one verdict per case and a summary with the case count; peer cases use only ephemeral
+  loopback ports and commits no generated files or keys.
 - Also runs the unchanged existing checks: the client suite (`tests/suite/run.sh`), bridge suite
   (`tests/bridge/run.sh`), record-free handshake suite (`tests/handshake/run.sh`), and policy check
   (`lake env lean tests/policy/Check.lean`) remain part of the package conformance command; the
@@ -875,7 +887,9 @@ cover at least:
    zero definite and indirect leaks over create/refuse/use/free paths.
 10. **Unchanged client checks**: the existing `tests/suite/run.sh`, `tests/bridge/run.sh`,
     `tests/handshake/run.sh`, and `tests/policy/Check.lean` checks continue to pass unchanged, and
-    the library target's import closure stays free of socket/runtime modules.
+    the library target's import closure stays free of socket/runtime modules. The import-boundary
+    case runs no peer or loopback socket; the driver inspects the library modules and the runner
+    compiles `tests/server/ImportCheck.lean`.
 
 ## 10. Measured OpenSSL behavior
 
