@@ -276,20 +276,27 @@ SNI selection/reporting, `abandon`, 0-RTT, OCSP/CRL, multiple certificates, and 
 cipher-suite or protocol-version accessors are not provided.
 
 A `Context` is immutable after creation, refcounted atomically, and serves sequential and
-interleaved sessions; live sessions survive `Context.free`, and frees are idempotent. Concurrent
-`Session.new` calls are permitted by design, but no multithreaded or concurrent-lane measurement
-has been taken; the caller serializes `Context.free` against `Session.new`. Handshake `wantOutput`,
-read `wantWrite`, write `wantRead`/`wantWrite`, and shutdown `wantRead`/`wantWrite` are defined by
-the outcome types and bridge but are not individually exercised by a V case; alert codes and
-verify results are the OpenSSL 3.5.8 baseline while the classification predicates are the
-contract.
+interleaved sessions; live sessions survive `Context.free`, and frees are idempotent.
+`V14-concurrent` measured one immutable context serving four dedicated OS threads calling
+`Session.new` concurrently, each session completing a TLS 1.3 handshake, negotiating `h2`,
+exchanging its own distinct 4096-byte payload byte-for-byte against its own independent OpenSSL
+client process, and closing cleanly, with a sequential seed-0 control on the same context passing
+in the same invocation; observed OS-thread identities were distinct from the main thread and from
+each other, and valgrind reported zero definite and indirect leaks. The caller still serializes
+`Context.free` against `Session.new`, and a `Session` is still used by one caller at a time; the
+measurement makes no claim about other thread counts, performance, or lock freedom. Handshake
+`wantOutput`, read `wantWrite`, write `wantRead`/`wantWrite`, and shutdown
+`wantRead`/`wantWrite` are defined by the outcome types and bridge but are not individually
+exercised by a V case; alert codes and verify results are the OpenSSL 3.5.8 baseline while the
+classification predicates are the contract.
 
 Conformance: `nix develop "path:$PWD" -c lake build tls-server-contract` then
 `nix develop "path:$PWD" -c bash tests/server/run.sh` (filter with `--case <id>`; `--valgrind`
-checks leaks). The independent OpenSSL 3.5 client is `fixtures/server/peer.c`, the loopback driver
-is `Tls/Test/ServerMain.lean`, and `V13-import` runs no peer or loopback socket. Scenario IDs
-V1–V13 are recorded in `AGENTS.md` and the per-case contracts in
-`tests/server/server.contract.md`.
+checks leaks, including `V14-concurrent`). The independent OpenSSL 3.5 client is
+`fixtures/server/peer.c`, the loopback driver is `Tls/Test/ServerMain.lean`, `V14-concurrent`
+starts a sequential control peer and four dedicated-thread worker peers over loopback and checks
+the driver's thread-evidence file, and `V13-import` runs no peer or loopback socket. Scenario IDs
+V1–V14 are recorded in `AGENTS.md` and the per-case contracts in `tests/server/server.contract.md`.
 
 ## Release plan
 

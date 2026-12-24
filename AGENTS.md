@@ -117,15 +117,18 @@
   - `nix develop "path:$PWD" -c lake build tls-server-contract` — builds the on-demand server conformance
     executable at `.lake/build/bin/tls-server-contract`; its module `Tls.Test.ServerMain` and the OpenSSL
     bridge compile only then.
-  - `nix develop "path:$PWD" -c bash tests/server/run.sh` — V1–V13, the server-mode record session
+  - `nix develop "path:$PWD" -c bash tests/server/run.sh` — V1–V14, the server-mode record session
     conformance cases. Build `tls-server-contract` first; an absent executable is a harness error (exit 2).
     The runner generates fresh credentials under a temporary directory, compiles the independent OpenSSL 3.5
     client peer `fixtures/server/peer.c`, and runs one driver invocation per peer case over `127.0.0.1`
     loopback; the driver carrier `Tls/Test/ServerMain.lean` owns the socket while the library imports no socket
-    or concurrency runtime. `V13-import` is the exception: it runs no loopback peer and starts no readiness
-    file; the driver inspects the six library modules with `Tls/Test/ServerMain.lean` as the affirmative
-    control, checks `Tls/Handshake.lean` imports only `Tls.Config`, and the runner compiles
-    `tests/server/ImportCheck.lean`.
+    or concurrency runtime. `V14-concurrent` starts five independent peer processes (a sequential seed-0
+    control and four seeded workers), passes `--evidence-file` to the driver, and checks the observed
+    OS-thread identities, barrier participants, payload seeds, and timestamps in that evidence file; the
+    driver's single result line, empty stderr, and readiness-file protocol are unchanged. `V13-import` is the
+    exception: it runs no loopback peer and starts no readiness file; the driver inspects the six library
+    modules with `Tls/Test/ServerMain.lean` as the affirmative control, checks `Tls/Handshake.lean` imports
+    only `Tls.Config`, and the runner compiles `tests/server/ImportCheck.lean`.
   - `nix develop "path:$PWD" -c bash tests/server/run.sh --case V4-records` — one named server case with
     its peer. `--case` accepts only a shipped V ID; an unknown name exits 2.
   - `nix develop "path:$PWD" -c bash tests/server/run.sh --valgrind` — every server case under memcheck,
@@ -133,6 +136,14 @@
   - `nix develop "path:$PWD" -c bash tests/server/run.sh --case V12-reuse --valgrind` — V12-reuse under
     memcheck: context reuse, interleaved sessions, a live session after `Context.free`, and idempotent frees
     report zero definite and indirect leaks.
+  - `nix develop "path:$PWD" -c bash tests/server/run.sh --case V14-concurrent` — V14-concurrent alone: a
+    sequential seed-0 control on one shared context followed by four dedicated OS-thread workers
+    concurrently calling `Session.new`, each completing a handshake, 4096-byte seeded payload echo, and
+    clean close against its own independent peer, with the driver's thread-evidence file checked by the
+    runner.
+  - `nix develop "path:$PWD" -c bash tests/server/run.sh --case V14-concurrent --valgrind` — V14-concurrent
+    under memcheck: the concurrent shared-context sessions, their independent peer exchanges, and the
+    context and session frees report zero definite and indirect leaks.
   - `nix develop "path:$PWD" -c bash tests/server/run.sh --case V1-setup-path --valgrind` — V1-setup-path
     under memcheck: every setup refusal and complete-pair and no-client-auth control report zero definite
     and indirect leaks.
@@ -322,11 +333,13 @@
 - `H9` and `H17` are not shipped scenario IDs; the client peer-absent extension-0x39 branch is covered by
   `H30`.
 
-### Server conformance (V1–V13)
+### Server conformance (V1–V14)
 
 `tests/server/server.contract.md` records the actor, boundary, given/when/then, and relational bindings for
 each case. Every case except `V13-import` runs over `127.0.0.1` against the independent OpenSSL client
-`fixtures/server/peer.c`; `V13-import` inspects the library sources and compiles
+`fixtures/server/peer.c`; `V14-concurrent` starts one sequential control peer and four independent worker
+peers over loopback and uses four dedicated OS threads in the driver, with the runner checking the driver's
+thread-evidence file; `V13-import` inspects the library sources and compiles
 `tests/server/ImportCheck.lean`. The driver `Tls/Test/ServerMain.lean` owns the loopback socket while the
 library modules own no socket and import no concurrency runtime.
 
@@ -456,14 +469,28 @@ library modules own no socket and import no concurrency runtime.
   `Tls/Handshake.lean` imports only `Tls.Config`; and
   `nix develop "path:$PWD" -c lake env lean tests/server/ImportCheck.lean` compiles a module importing only
   `Tls.Handshake` and using its public types, proving `Tls.Handshake` is usable without `Tls.Server`.
+- `V14-concurrent` — one immutable context with ALPN `h2` and `.require` serves a sequential seed-0
+  control session on the main thread and then four dedicated OS-thread workers that concurrently call
+  `Session.new` on the same context; each session completes a TLS 1.3 handshake, negotiates `h2`,
+  echoes its own distinct 4096-byte seeded payload byte-for-byte against its own independent OpenSSL
+  peer process, and closes cleanly. All five peers report `handshake=complete`, `alpn=h2`,
+  `server_subject=CN=localhost`, `verify_result=0`, `sent_len=4096`, `echo_len=4096`, `echo_match=1`,
+  `sent_shutdown=1`, `received_shutdown=1`, `stream=closed`, and `alert=0`. The runner checks the
+  driver's thread-evidence file for four numeric worker thread ids distinct from each other and from
+  `main_thread`, each worker's `session_new_thread` and `handshake_thread` equal to its `thread`,
+  `barrier_participants=5`, payload seeds exactly 1–4, and numeric timestamps with `end >= start`. The
+  case passes under `--valgrind` with zero definite and indirect leaks.
 
 The server alert codes and verification observations recorded in the cases are the measured OpenSSL 3.5.8
 baseline; the bridge classifies through the documented predicates (certificate absence or ERR 199,
 verify-result groups, ERR `unexpected_eof`, ERR `protocol is shutdown`, captured alert descriptions), so
-supported OpenSSL 3.5+ releases may change numeric details without changing the contract. No multi-threaded
-or concurrent-lane measurement of a shared context was taken; one `Context` is immutable after creation and
-atomically reference-counted, concurrent `Session.new` calls are permitted, and the caller serializes
-`Context.free` against `Session.new`.
+supported OpenSSL 3.5+ releases may change numeric details without changing the contract. `V14-concurrent`
+is the measured concurrent shared-context rule: one immutable `Context` served four dedicated OS threads
+calling `Session.new` concurrently over loopback against independent peers, each session completing a
+handshake, its own distinct 4096-byte payload echo, and a clean close, with a sequential seed-0 control on
+the same context, observed distinct OS-thread identities, and zero definite and indirect leaks under
+`--valgrind`; the caller still serializes `Context.free` against `Session.new`, one session is still driven
+by one caller at a time, and no claim is made about arbitrary thread counts, performance, or lock freedom.
 
 Out-of-scope items for this cut are documented in `docs/server-session.md`: there is no server `abandon`;
 no TLS 1.2 or earlier server session; no session tickets, resumption, 0-RTT, or post-handshake
@@ -516,8 +543,13 @@ configuration; and no negotiated cipher-suite or protocol-version accessors (`se
   `Context` may serve sequential and interleaved sessions and concurrent `Session.new` calls; each
   `Session` owns an independent `SSL` object and its own reference to the atomically refcounted native
   context, so live sessions remain usable after `Context.free`, and repeated `Context.free` and
-  `Session.free` are idempotent. The caller serializes `Context.free` against `Session.new`; no
-  multithreaded or concurrent-lane measurement of a shared context was taken.
+  `Session.free` are idempotent. The caller serializes `Context.free` against `Session.new`, and a
+  `Session` is still used by one caller at a time. `V14-concurrent` measures one immutable context shared
+  by four dedicated OS threads calling `Session.new` concurrently against independent peers, each session
+  completing a handshake, its own distinct 4096-byte payload echo, and a clean close, with a sequential
+  seed-0 control on the same context, observed distinct OS-thread identities, and zero definite and
+  indirect leaks under valgrind; no claim is made about arbitrary thread counts, performance, or lock
+  freedom.
 - Context validation is the single refusal point and happens before any handshake byte can exist:
   configuration shape and text checks run before any native call and are repeated at the native entry
   before `SSL_CTX` allocation; the native build then allocates `SSL_CTX` and sets the TLS 1.3 version
@@ -564,8 +596,9 @@ configuration; and no negotiated cipher-suite or protocol-version accessors (`se
   separate OpenSSL 3.5 client process sharing no code with the bridge, credentials are generated under a
   temporary directory, and traffic is loopback `127.0.0.1` only. The measured alert, verify-result, and
   record observations are the OpenSSL 3.5.8 baseline, while the contract is the classification predicates
-  across the supported OpenSSL 3.5+ range; no multi-threaded context sharing, SNI selection, 0-RTT, or
-  TLS 1.2 server behavior is measured or provided.
+  across the supported OpenSSL 3.5+ range; concurrent context sharing is measured by `V14-concurrent`
+  (four dedicated OS threads on one immutable context against independent loopback peers with a sequential
+  seed-0 control), while SNI selection, 0-RTT, and TLS 1.2 server behavior are not measured or provided.
 - When a scenario exists, its file lives in this repository under `tests/`, and the command that
   runs it is recorded here with the scenario's ID. An executable check drives a public executable,
   names the actor and the boundary, and asserts its own outcome. It uses peers it starts itself or

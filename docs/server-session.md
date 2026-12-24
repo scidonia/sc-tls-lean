@@ -174,10 +174,15 @@ Sharing rule:
 
 Measured context reuse on OpenSSL 3.5.8 confirmed that one `SSL_CTX` served sequential and
 interleaved `SSL` objects, remained usable after `SSL_free` of every object, and remained usable
-after one of two interleaved sessions was freed. No multi-threaded measurement was taken; the
-concurrent-sharing rule rests on the context being immutable after creation, the atomic reference
-count, and OpenSSL's documented `SSL_CTX` thread safety, with independent sessions and `Context.free`
-serialized against `Session.new`.
+after one of two interleaved sessions was freed. Those probes stayed on one thread; the independent
+socket/peer measurement of concurrent sharing is server conformance case `V14-concurrent` (§9).
+There, one immutable `Context` served a sequential seed-0 control session and then four dedicated OS
+threads calling `Session.new` concurrently: each session completed a TLS 1.3 handshake, negotiated
+`h2`, exchanged its own distinct 4096-byte payload byte-for-byte against its own independent OpenSSL
+client process, and closed cleanly; observed OS-thread identities were distinct from the main
+thread and from each other, and valgrind reported zero definite and indirect leaks. `Context.free`
+remains serialized against `Session.new`, and a `Session` is still used by one caller at a time.
+The measurement makes no claim about arbitrary thread counts, performance, or lock freedom.
 
 ## 3. Per-connection session API
 
@@ -699,9 +704,13 @@ Native behavior constraints:
 - Context reuse: each `SSL` keeps its own `SSL_CTX` reference, the context wrapper carries an
   atomic reference count, and `sctls_srv_ctx_free` releases only the caller's reference. Sessions
   hold their reference until `sctls_srv_free`, so freeing the context does not invalidate live
-  sessions. Measured reuse was sequential and interleaved on one thread with `SSL_free` in between;
-  no multi-thread measurement was taken, and callers serialize `Context.free` against
-  `Session.new`.
+  sessions. These disposable probes measured reuse sequential and interleaved on one thread with
+  `SSL_free` in between. The independent socket/peer measurement of concurrent reuse is
+  `V14-concurrent` in §9: four dedicated OS threads called `Session.new` concurrently on one
+  shared context and each completed an independent handshake, 4096-byte payload exchange, and clean
+  close against its own peer process, with a sequential seed-0 control on the same context; callers
+  still serialize `Context.free` against `Session.new`, and no concurrent call is made on one
+  session.
 - Any refusal or allocation failure releases every partially allocated `SSL_CTX`, `SSL`, BIO,
   ALPN wire buffer, and wrapper; a context or session handle is freed at most once by the Lean
   layer. The Lean layer enforces the post-release checks and canonical `IO.Error` naming of §3
@@ -761,7 +770,11 @@ The runner mirrors `tests/handshake/run.sh` conventions:
 - Runs one invocation of the driver per peer case over 127.0.0.1 loopback. The driver's Lean test
   carrier owns the loopback socket, accepts the peer connection, and pumps `Tls.Server` with bytes
   read and written on that socket; the peer is an OpenSSL client process connecting to 127.0.0.1.
-  No public network is used. The `V13-import` case is the one exception: it starts no listener or
+  No public network is used. Each peer case starts one independent client process per connection,
+  except `V14-concurrent`, which starts five independent peer processes in order — the sequential
+  seed-0 control and four seeded workers — and passes `--evidence-file <temporary path>` to the
+  driver so the runner can check the observed OS-thread identities, barrier participants, payload
+  seeds, and timestamps. The `V13-import` case is the one exception: it starts no listener or
   peer, starts no readiness file, and inspects the six library modules `Tls.lean`, `Tls/Config.lean`,
   `Tls/Session.lean`, `Tls/Handshake.lean`, `Tls/Server.lean`, and `Tls/Policy.lean` for `Std.Async`
   and `LeanIn` with `Tls/Test/ServerMain.lean` as the affirmative control; it also checks that
@@ -771,7 +784,8 @@ The runner mirrors `tests/handshake/run.sh` conventions:
   checks use stdout and stderr: the runner passes `--ready-file <temporary path>`, the driver binds
   127.0.0.1 on an ephemeral port and writes the single newline-terminated line `127.0.0.1:<port>`
   to that file before waiting for the peer, and the runner waits for a valid port line, then starts
-  the peer with `--connect 127.0.0.1:<port>`.
+  the peer with `--connect 127.0.0.1:<port>`. The readiness and result-line protocols are unchanged
+  for `V14-concurrent`.
 - Driver result convention matches `tests/handshake/run.sh`'s `invoke_case`: the driver's standard
   output must contain exactly one line, `<case> ok` on exit 0 or `<case> FAIL: <reason>` on exit 1,
   and its standard error must be empty. For peer cases, after both the driver and the peer finish,
@@ -779,9 +793,11 @@ The runner mirrors `tests/handshake/run.sh` conventions:
   with exit status, and exit 2 or a timeout treated as a harness error) and checks the peer's
   structured `key=value` report lines (negotiated ALPN and cipher, verified server subject,
   received fatal alert code, clean-close versus abrupt-end report, and any reported application
-  bytes). The `V13-import` driver alone emits its one result line and the runner checks
-  `ImportCheck.lean`. A peer-case driver that exits before writing the readiness line, or writes a
-  malformed port, is a harness error (exit 2).
+  bytes). For `V14-concurrent` it also checks the driver's evidence file; the driver writes no
+  evidence lines to stdout or stderr, and missing or malformed evidence is a case failure. The
+  `V13-import` driver alone emits its one result line and the runner checks `ImportCheck.lean`. A
+  peer-case driver that exits before writing the readiness line, or writes a malformed port, is a
+  harness error (exit 2).
 - Accepts `--case <id>` (an unknown case exits 2) and optional `--valgrind`. With `--valgrind`,
   memcheck runs require zero definite and indirect leaks; memcheck is also applied to free and
   refusal paths. Exit status is 0 when every selected case passed, 1 when any selected case failed,
@@ -809,13 +825,19 @@ Lean bridge. It is a TLS client that connects to `127.0.0.1:<port>` and supports
   malformed material;
 - cap or force the protocol version (`--max-version` / `--min-version`; default TLS 1.3, with a
   TLS 1.2-only mode for the version-refusal row);
-- exchange application bytes in both directions (send a configured payload and either echo it back
-  or compare the received bytes);
+- exchange application bytes in both directions (send a configured payload with `--payload-hex`, a
+  generated deterministic pattern with `--payload-pattern <n>`, or that pattern varied by
+  `--payload-seed <n>` in 0..255 with default 0 preserving the unseeded pattern byte-for-byte, and
+  either echo it back or compare the received bytes);
 - observe and report the negotiated ALPN protocol and cipher suite;
 - report a received fatal TLS alert code when the handshake is refused;
 - distinguish a clean `close_notify` (read returns end-of-stream with orderly shutdown) from an
   abrupt transport end, and report it as a structured line;
 - report its own structured `key=value` findings on standard output and its exit status.
+
+`V14-concurrent` runs five independent peer processes against one listener: the sequential seed-0
+control peer and four worker peers with seeds 1–4, each sending its own distinct 4096-byte payload;
+they connect over loopback as separate processes.
 
 The peer must also be usable to perform a `KeyUpdate` control (flush a scheduled client KeyUpdate
 and optionally send application data in the same flight) and to report a zero-NewSessionTicket
@@ -884,7 +906,13 @@ cover at least:
    sessions; freeing one session does not disturb a live session; a session remains usable after
    `Context.free` while a live session holds its reference; `Session.new` on a freed context throws
    the named `IO.Error`; repeated `Context.free` and `Session.free` are idempotent; valgrind reports
-   zero definite and indirect leaks over create/refuse/use/free paths.
+   zero definite and indirect leaks over create/refuse/use/free paths. One context also serves four
+   dedicated OS threads calling `Session.new` concurrently against four independent peer processes,
+   each thread completing its own handshake, payload echo, and clean close, with a sequential
+   seed-0 control on the same context in the same invocation; the runner checks the driver's thread
+   evidence (four distinct worker ids distinct from the main thread, each worker's `Session.new` and
+   handshake observed on its own thread, barrier participants, distinct seeded payloads, and
+   timestamps), and `--valgrind` reports zero definite and indirect leaks for the concurrent case.
 10. **Unchanged client checks**: the existing `tests/suite/run.sh`, `tests/bridge/run.sh`,
     `tests/handshake/run.sh`, and `tests/policy/Check.lean` checks continue to pass unchanged, and
     the library target's import closure stays free of socket/runtime modules. The import-boundary
@@ -898,7 +926,8 @@ disposable in-process memory-BIO probes of a TLS 1.3 server session and an indep
 client. They are recorded as version-specific baseline facts: alert codes, `verify_result` values,
 and ERR reason numbers can differ across OpenSSL versions, and the bridge must continue to
 classify through the documented predicates rather than trusting a single numeric literal. All probes
-used memory BIOs in one process; no multi-threaded measurement was taken.
+used memory BIOs in one process on one thread; the socket/peer measurement of concurrent
+`Session.new` on one shared context is the `V14-concurrent` conformance case in §9.
 
 ### 10.1 Server context setup and key mismatch
 
@@ -1092,9 +1121,15 @@ Additional verification observations:
 - The present-but-empty and malformed ALPN rows used raw ClientHello probes and no full handshake;
   OpenSSL's client API refuses zero-length ALPN entries, so ordinary client behavior for those
   encodings could not complete a handshake.
-- No multi-threaded or concurrent-lane use of one context was measured. The sharing rule uses
-  immutable context configuration, atomic reference counting, independent sessions, and OpenSSL's
-  documented `SSL_CTX` thread safety; `Context.free` must be serialized against `Session.new`.
+- Concurrent use was measured only as `V14-concurrent` (§9): one immutable context shared across
+  four dedicated OS threads calling `Session.new` concurrently on loopback against five independent
+  OpenSSL peer processes (one sequential seed-0 control and four seeded workers), each session
+  completing a handshake, echoing its own distinct 4096-byte payload, and closing cleanly, with
+  observed distinct OS-thread identities and zero definite and indirect leaks under valgrind. The
+  sharing rule still rests on immutable context configuration, atomic reference counting,
+  independent sessions, and OpenSSL's documented `SSL_CTX` thread safety. No concurrent call is
+  made on one session, `Context.free` must be serialized against `Session.new`, and no claim is
+  made about arbitrary thread counts, performance, or lock freedom.
 - Alert codes, `verify_result` values, ERR reason numbers, record sizes, and callback event encodings
   are OpenSSL 3.5.8 observations. Different OpenSSL releases in the supported 3.5+ range may change
   numeric details; the classification predicates (certificate absence/ERR 199, verify result groups,
@@ -1112,7 +1147,9 @@ questions in this record.
    or threads for concurrent `Session.new`; sessions never share an `SSL` object. The context is
    atomically reference-counted: the context handle holds one reference, each session holds its own
    until freed, and `Context.free` is idempotent and serialized against `Session.new`. Existing
-   sessions survive `Context.free`.
+   sessions survive `Context.free`. This rule is measured by `V14-concurrent` (§9) with four
+   dedicated OS threads and independent peers; a `Session` remains one caller at a time, and the
+   measurement makes no claim about arbitrary thread counts, performance, or lock freedom.
 2. **Per-connection handover across HTTP/1.1 upgrade.** A `Session` carries no runtime or lane
    binding and retains no socket or transport. It is driven by one caller at a time and one
    direction at a time, and moves between lanes only by exclusive handoff with no concurrent calls.
