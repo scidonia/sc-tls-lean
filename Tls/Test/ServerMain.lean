@@ -12,12 +12,13 @@
   cases cover context setup refusals, ALPN selection and policy, fail-closed client-certificate
   verification, application records and chunking, write-half shutdown and truncation, transparent
   KeyUpdate, ticket and resumption suppression, TLS 1.3 only and malformed ClientHello refusals,
-  accessors and the failure peek, post-release errors, context reuse and lifetime, and the library
-  import boundary.
+  accessors and the failure peek, post-release errors, context reuse and lifetime, concurrent
+  sharing of one context across dedicated OS threads, and the library import boundary.
 -/
 
 import Std.Async.TCP
 import Std.Async.Timer
+import Std.Sync.Barrier
 import Tls.Server
 
 open Std.Async
@@ -47,6 +48,7 @@ private structure Options where
   badServerKey : Option String := none
   clientSubject : Option String := none
   alertExpectations : Array Nat := #[]
+  evidenceFile : Option String := none
 
 private structure RefusalRow where
   what : String
@@ -139,6 +141,12 @@ private def patternByte (index : Nat) : UInt8 :=
 private def patternPayload (size : Nat) : ByteArray :=
   ByteArray.mk ((List.range size).map patternByte).toArray
 
+private def seededPatternByte (index seed : Nat) : UInt8 :=
+  UInt8.ofNat ((index * 31 + 7 + seed * 131) % 256)
+
+private def seededPatternPayload (size seed : Nat) : ByteArray :=
+  ByteArray.mk ((List.range size).map (fun index => seededPatternByte index seed)).toArray
+
 private def alpnNoCommonRecord : ByteArray :=
   ByteArray.mk #[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x78]
 
@@ -203,6 +211,8 @@ private partial def parseOptions (args : List String) (options : Options) :
         match parseNatList (value.splitOn ",") #[] with
         | .error message => throw message
         | .ok alerts => parseOptions rest { options with alertExpectations := alerts }
+      else if flag == "--evidence-file" then
+        parseOptions rest { options with evidenceFile := some value }
       else
         throw s!"unknown argument {flag}"
 
@@ -1991,6 +2001,249 @@ private def caseV12Reuse (options : Options) (server : Std.Async.TCP.Socket.Serv
   finally
     Tls.Server.Context.free ctx
 
+/-! ## V14 — concurrent context sharing -/
+
+private def concurrentWorkerCount : Nat := 4
+private def concurrentPayloadSize : Nat := 4096
+private def concurrentBarrierParticipants : Nat := 5
+private def concurrentWorkerSeeds : Array Nat := #[1, 2, 3, 4]
+
+private partial def readExactLoop (session : SSession) (conn : Conn) (needed : Nat)
+    (acc : ByteArray) (fuel : Nat) (what : String) : IO ByteArray := do
+  if acc.size == needed then
+    pure acc
+  else if acc.size > needed then
+    fail s!"{what}: the read collected {acc.size} byte(s), more than the {needed}-byte payload"
+  else if fuel = 0 then
+    fail s!"{what}: the read stopped after {acc.size} of {needed} bytes"
+  else
+    let remaining := needed - acc.size
+    match ← readAttempt session conn remaining false 65536 with
+    | .data bytes =>
+        if bytes.isEmpty then
+          fail s!"{what}: a read returned an empty plaintext chunk"
+        else if bytes.size > remaining then
+          fail s!"{what}: a read returned {bytes.size} byte(s), beyond the {remaining} remaining"
+        else
+          readExactLoop session conn needed (ByteArray.append acc bytes) (fuel - 1) what
+    | .eof => fail s!"{what}: the read reached eof after {acc.size} of {needed} bytes"
+    | .refused error => fail s!"{what}: the read was refused with {describeError error}"
+    | .stuck reason => fail s!"{what}: {reason}"
+
+private def readExact (session : SSession) (conn : Conn) (needed : Nat)
+    (what : String) : IO ByteArray :=
+  readExactLoop session conn needed ByteArray.empty 65536 what
+
+private def echoFlow (session : SSession) (conn : Conn) (what : String) : IO ByteArray := do
+  requireCompleteHandshake session conn what
+  requireAlpn session "h2" what
+  expectNoFailure session what
+  let payload ← readExact session conn concurrentPayloadSize what
+  writeAllOrFail session conn payload s!"{what} echo" false
+  let outcome ← Tls.Server.Session.shutdown session
+  expectOutcome outcome .queued s!"{what} shutdown"
+  let _ ← drainCollect session conn 64
+  let (extra, terminal) ← readUntilEnd session conn ByteArray.empty false 2048
+  if !extra.isEmpty then
+    fail s!"{what}: the read returned {extra.size} unexpected byte(s) after the echo"
+  match terminal with
+  | .eof => pure ()
+  | .data _ => fail s!"{what}: the read returned data after the peer close_notify"
+  | .refused error => fail s!"{what}: the close read was refused with {describeError error}"
+  | .stuck reason => fail s!"{what}: {reason}"
+  expectNoFailure session s!"{what} after the close"
+  pure payload
+
+private structure WorkerOutcome where
+  index : Nat
+  ok : Bool
+  reason : String
+  tid0 : UInt64
+  tid1 : UInt64
+  tid2 : UInt64
+  seed : Nat
+  payloadLen : Nat
+  sessionNewStartNs : Nat
+  sessionNewEndNs : Nat
+  flowStartNs : Nat
+  flowEndNs : Nat
+
+private def runConcurrentWorker (index : Nat) (ctx : SContext) (barrier : Std.Barrier)
+    (conn : Conn) : IO WorkerOutcome := do
+  let tid0 ← IO.getTID
+  let flowStartNs ← IO.monoNanosNow
+  let _ ← barrier.wait
+  let sessionNewStartNs ← IO.monoNanosNow
+  let result ← Tls.Server.Session.new ctx
+  let sessionNewEndNs ← IO.monoNanosNow
+  let tid1 ← IO.getTID
+  let base : WorkerOutcome :=
+    { index := index, ok := false, reason := "", tid0 := tid0, tid1 := tid1, tid2 := 0, seed := 0,
+      payloadLen := 0, sessionNewStartNs := sessionNewStartNs,
+      sessionNewEndNs := sessionNewEndNs, flowStartNs := flowStartNs, flowEndNs := flowStartNs }
+  match result with
+  | .error error =>
+      closeConn conn
+      pure { base with reason := s!"worker {index}: Session.new refused with {describeError error}" }
+  | .ok session =>
+      try
+        try
+          let outcome ← try
+              let payload ← echoFlow session conn s!"worker {index}"
+              let tid2 ← IO.getTID
+              let flowEndNs ← IO.monoNanosNow
+              if payload.size != concurrentPayloadSize then
+                pure { base with
+                  tid2 := tid2
+                  flowEndNs := flowEndNs
+                  payloadLen := payload.size
+                  reason := s!"worker {index}: the echoed payload was {payload.size} byte(s), expected {concurrentPayloadSize}" }
+              else do
+                let mut matchedSeeds : Array Nat := #[]
+                for seed in concurrentWorkerSeeds do
+                  if byteArrayEq payload (seededPatternPayload concurrentPayloadSize seed) then
+                    matchedSeeds := matchedSeeds.push seed
+                if matchedSeeds.size != 1 then
+                  pure { base with
+                    tid2 := tid2
+                    flowEndNs := flowEndNs
+                    payloadLen := payload.size
+                    reason := s!"worker {index}: the echoed payload matched {matchedSeeds.size} candidate seed(s), expected exactly one" }
+                else
+                  pure { base with
+                    ok := true
+                    tid2 := tid2
+                    flowEndNs := flowEndNs
+                    seed := matchedSeeds.getD 0 0
+                    payloadLen := payload.size }
+            catch error =>
+              let tid2 ← IO.getTID
+              let flowEndNs ← IO.monoNanosNow
+              pure { base with
+                tid2 := tid2
+                flowEndNs := flowEndNs
+                reason := s!"worker {index}: {error}" }
+          pure outcome
+        finally
+          Tls.Server.Session.free session
+      finally
+        closeConn conn
+
+private def writeThreadEvidence (path : String) (mainTid : UInt64)
+    (workers : Array WorkerOutcome) : IO Unit := do
+  let mut lines : Array String := #[
+    "worker_count=4",
+    "payload_size=4096",
+    "barrier_participants=5",
+    s!"main_thread={mainTid}"
+  ]
+  for worker in workers do
+    let i := worker.index
+    lines := lines.push s!"worker_{i}_thread={worker.tid0}"
+    lines := lines.push s!"worker_{i}_session_new_thread={worker.tid1}"
+    lines := lines.push s!"worker_{i}_handshake_thread={worker.tid2}"
+    lines := lines.push s!"worker_{i}_payload_seed={worker.seed}"
+    lines := lines.push s!"worker_{i}_session_new_start_ns={worker.sessionNewStartNs}"
+    lines := lines.push s!"worker_{i}_session_new_end_ns={worker.sessionNewEndNs}"
+    lines := lines.push s!"worker_{i}_flow_start_ns={worker.flowStartNs}"
+    lines := lines.push s!"worker_{i}_flow_end_ns={worker.flowEndNs}"
+  IO.FS.writeFile path (String.intercalate "\n" lines.toList ++ "\n")
+
+private def requireDistinctWorkerThreads (mainTid : UInt64)
+    (workers : Array WorkerOutcome) : IO Unit := do
+  let mut ids : Array UInt64 := #[mainTid]
+  for worker in workers do
+    check (worker.tid0 == worker.tid1)
+      s!"worker {worker.index}: Session.new ran on thread {worker.tid1}, not the worker thread {worker.tid0}"
+    check (worker.tid1 == worker.tid2)
+      s!"worker {worker.index}: the handshake ran on thread {worker.tid2}, not the Session.new thread {worker.tid1}"
+    ids := ids.push worker.tid0
+  for i in List.range ids.size do
+    for j in List.range ids.size do
+      if i < j then
+        let left := ids.getD i 0
+        let right := ids.getD j 0
+        check (left != right)
+          s!"V14-concurrent: thread id {left} was observed on more than one of the main thread and four worker threads"
+
+private def requireDistinctWorkerSeeds (workers : Array WorkerOutcome) : IO Unit := do
+  let mut seeds : Array Nat := #[]
+  for worker in workers do
+    check (worker.payloadLen == concurrentPayloadSize)
+      s!"worker {worker.index}: the echoed payload was {worker.payloadLen} byte(s), expected {concurrentPayloadSize}"
+    check (worker.seed >= 1 && worker.seed <= 4)
+      s!"worker {worker.index}: the payload seed {worker.seed} is outside 1..4"
+    seeds := seeds.push worker.seed
+  for i in List.range seeds.size do
+    for j in List.range seeds.size do
+      if i < j then
+        let left := seeds.getD i 0
+        let right := seeds.getD j 0
+        check (left != right)
+          s!"V14-concurrent: workers {i + 1} and {j + 1} exchanged the same payload seed {left}"
+        check (!byteArrayEq (seededPatternPayload concurrentPayloadSize left)
+                              (seededPatternPayload concurrentPayloadSize right))
+          s!"V14-concurrent: payload seeds {left} and {right} did not produce distinct payloads"
+
+private def caseV14Concurrent (options : Options) (server : Std.Async.TCP.Socket.Server) : IO Unit := do
+  let serverCert ← requireStringIO options.serverCert "--server-cert"
+  let serverKey ← requireStringIO options.serverKey "--server-key"
+  let evidencePath ← requireStringIO options.evidenceFile "--evidence-file"
+  let ctx ← requireContext (baseConfig serverCert serverKey) "V14-concurrent"
+  let ctx ← Runtime.markMultiThreaded ctx
+  let barrier ← Std.Barrier.new concurrentBarrierParticipants
+  let barrier ← Runtime.markMultiThreaded barrier
+  try
+    let mainTid ← IO.getTID
+    -- A sequential control session on the main thread over the shared context before any worker starts.
+    let controlConn ← acceptBounded server
+    let controlPayload ← try
+        let controlSession ← requireSession ctx "V14-concurrent control"
+        try
+          echoFlow controlSession controlConn "V14-concurrent control"
+        finally
+          Tls.Server.Session.free controlSession
+      finally
+        closeConn controlConn
+    check (byteArrayEq controlPayload (seededPatternPayload concurrentPayloadSize 0))
+      "V14-concurrent control: the echoed payload did not match the seed-0 4096-byte pattern"
+    -- Four worker connections, each handed exclusively to one dedicated-thread worker.
+    let mut workerConns : Array Conn := #[]
+    for _ in List.range concurrentWorkerCount do
+      workerConns := workerConns.push (← acceptBounded server)
+    let mut tasks : Array (Task (Except IO.Error WorkerOutcome)) := #[]
+    for i in List.range concurrentWorkerCount do
+      let some conn := workerConns[i]?
+        | fail "V14-concurrent: a worker connection was missing"
+      let task ← IO.asTask (runConcurrentWorker (i + 1) ctx barrier conn)
+        (prio := Task.Priority.dedicated)
+      tasks := tasks.push task
+    let _ ← barrier.wait
+    let mut workers : Array WorkerOutcome := #[]
+    let mut failures : Array String := #[]
+    for task in tasks do
+      match ← IO.wait task with
+      | .ok outcome =>
+          workers := workers.push outcome
+          unless outcome.ok do
+            failures := failures.push outcome.reason
+      | .error error =>
+          failures := failures.push s!"a worker task failed: {error}"
+    unless failures.isEmpty do
+      fail s!"V14-concurrent: {String.intercalate "; " failures.toList}"
+    check (workers.size == concurrentWorkerCount)
+      s!"V14-concurrent: observed {workers.size} worker outcome(s), expected {concurrentWorkerCount}"
+    requireDistinctWorkerThreads mainTid workers
+    requireDistinctWorkerSeeds workers
+    for worker in workers do
+      check (worker.sessionNewEndNs >= worker.sessionNewStartNs)
+        s!"worker {worker.index}: the Session.new timestamps went backwards"
+      check (worker.flowEndNs >= worker.flowStartNs)
+        s!"worker {worker.index}: the flow timestamps went backwards"
+    writeThreadEvidence evidencePath mainTid workers
+  finally
+    Tls.Server.Context.free ctx
+
 /-! ## V13 — library import boundary -/
 
 private def caseV13Import (options : Options) : IO Unit := do
@@ -2059,6 +2312,7 @@ private def runCase (options : Options) (server : Std.Async.TCP.Socket.Server) :
   | "V10-accessors" => caseV10Accessors options server
   | "V11-released" => caseV11Released options server
   | "V12-reuse" => caseV12Reuse options server
+  | "V14-concurrent" => caseV14Concurrent options server
   | other => fail s!"unknown case {other}"
 
 private def emitResult (caseName : String) (result : Except String Unit) : IO UInt32 := do
