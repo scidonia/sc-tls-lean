@@ -322,9 +322,10 @@
 ### Server conformance (V1–V13)
 
 `tests/server/server.contract.md` records the actor, boundary, given/when/then, and relational bindings for
-each case. Every case runs over `127.0.0.1` against the independent OpenSSL client `fixtures/server/peer.c`;
-the driver `Tls/Test/ServerMain.lean` owns the loopback socket while the library modules own no socket and
-import no concurrency runtime.
+each case. Every case except `V13-import` runs over `127.0.0.1` against the independent OpenSSL client
+`fixtures/server/peer.c`; `V13-import` inspects the library sources and compiles
+`tests/server/ImportCheck.lean`. The driver `Tls/Test/ServerMain.lean` owns the loopback socket while the
+library modules own no socket and import no concurrency runtime.
 
 - `V1-setup-path` — `Context.new` refuses an empty or NUL-carrying server certificate path, key path, or
   `caFile`; a supplied `caFile` with `requireClientCert = false`; an empty, comma-carrying, NUL-carrying, or
@@ -508,17 +509,18 @@ configuration; and no negotiated cipher-suite or protocol-version accessors (`se
   owns the transport and moves ciphertext with `feed` and `takeOutput`. The conformance driver
   `Tls/Test/ServerMain.lean` is outside the library target and owns the loopback carrier socket.
 - A `Context` is immutable after `Context.new` returns and is loaded once at listener startup; its
-  configuration and per-session state are never stored on the context. One `Context` may serve sequential
-  and interleaved sessions and concurrent `Session.new` calls; each `Session` owns an independent `SSL`
-  object and its own reference to the atomically refcounted native context, so live sessions remain usable
-  after `Context.free`, and repeated `Context.free` and `Session.free` are idempotent. The caller serializes
-  `Context.free` against `Session.new`; no multithreaded or concurrent-lane measurement of a shared context
-  was taken.
+  configuration is never mutated by a session, and no per-session state is stored on the context. One
+  `Context` may serve sequential and interleaved sessions and concurrent `Session.new` calls; each
+  `Session` owns an independent `SSL` object and its own reference to the atomically refcounted native
+  context, so live sessions remain usable after `Context.free`, and repeated `Context.free` and
+  `Session.free` are idempotent. The caller serializes `Context.free` against `Session.new`; no
+  multithreaded or concurrent-lane measurement of a shared context was taken.
 - Context validation is the single refusal point and happens before any handshake byte can exist:
+  configuration shape and text checks run before any native call, and the native load then reports
   certificate load, key load and key/certificate match, trust-store load only when client-certificate
-  verification is required, ALPN encoding, then allocation, in that fixed order. A `caFile` supplied while
-  `requireClientCert = false` is refused as unused, and a host with no usable trust store still starts a
-  non-mTLS server.
+  verification is required, and ALPN encoding in that order; an allocation failure is
+  `.refused .allocation none`. A `caFile` supplied while `requireClientCert = false` is refused as unused,
+  and a host with no usable trust store still starts a non-mTLS server.
 - Client-certificate verification is fail-closed when `requireClientCert = true`, against the platform trust
   store plus optional `caFile`: a missing certificate is `.peerCertificateRequired` (detected by certificate
   absence or ERR 199, not `verify_result`), untrusted chains are `.peerCertificateUntrusted`, expired and
